@@ -1,0 +1,11 @@
+/target
+**/__pycache__
+*.so
+*.pyd
+.venv
+python/.venv
+*.ipa
+*.apk
+
+# Golden Rizin dumps and the third-party binaries they describe: local only
+/testdata/

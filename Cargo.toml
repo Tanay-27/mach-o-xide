@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["core", "python", "spike"]
+# A path dependency of core, not a member (see vendor/cpp_demangle/Cargo.toml).
+exclude = ["vendor/cpp_demangle"]
+# The PyO3 extension only links under maturin (`maturin develop` in python/).
+default-members = ["core", "spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+# For `spike fuzz`: release speed, but integer overflow and debug assertions
+# panic, so the fuzzer catches arithmetic bugs as well as crashes.
+[profile.fuzz]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true

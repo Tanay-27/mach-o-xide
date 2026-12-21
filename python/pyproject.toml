@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "mach-o-xide"
+description = "Fast, low-memory Mach-O / IPA indexing for iOS app analysis (Rust + PyO3)"
+requires-python = ">=3.10"
+# The version comes from the workspace Cargo.toml ([workspace.package] version).
+dynamic = ["version"]
+license = "Apache-2.0"
+keywords = ["ios", "mach-o", "ipa", "rizin", "reverse-engineering"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Topic :: Security",
+    "Topic :: Software Development :: Disassemblers",
+]
+# Ships the project's LICENSE and NOTICE and the vendored cpp_demangle's
+# MIT and Apache-2.0 texts in every wheel. licenses/ holds symlinks to the
+# top-level files and into vendor/cpp_demangle/, because license-files can't
+# reach outside this directory.
+license-files = ["licenses/*"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.urls]
+Repository = "https://github.com/Tanay-27/mach-o-xide"
+
+[tool.maturin]
+# The native module is machoxide._machoxide; machoxide/ (Python) re-exports it.
+module-name = "machoxide._machoxide"
+python-source = "."
+python-packages = ["machoxide"]
+exclude = ["machoxide/**/__pycache__/**"]

@@ -1,0 +1,16 @@
+[package]
+name = "machoxide-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "_machoxide"
+crate-type = ["cdylib"]
+
+[dependencies]
+machoxide-core = { path = "../core" }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+aho-corasick = "1"
+rayon = "1"
