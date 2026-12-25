@@ -170,3 +170,63 @@ pub fn demangle(lang: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `spike rzaa <macho> [<out.json> | -] [<hex addr>,… | -]`: the `aa`-only
+/// profile's `aflj`, and `afbj` at each listed address, as JSON
+/// (`{"aflj": [...], "afbj": {addr: [...]}, "seconds": s}`) for
+/// scripts/aa_compare.py.
+pub fn aa(path: &str, out: Option<&str>, addrs: Option<&str>) -> Result<(), String> {
+    use functions::Profile;
+    let b = MachOBinary::open(path).map_err(|e| e.to_string())?;
+    let t = Instant::now();
+    let table = b.rz_functions_profile(Profile::Aa);
+    let seconds = t.elapsed().as_secs_f64();
+    let list: Vec<Value> = (0..table.len()).map(|i| record(&table.get(i))).collect();
+    let listed = match addrs {
+        Some("-") => {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+            s
+        }
+        a => a.unwrap_or("").replace(',', " "),
+    };
+    let mut afbj = serde_json::Map::new();
+    for a in listed.split_whitespace() {
+        let addr = u64::from_str_radix(a.trim_start_matches("0x"), 16).map_err(|e| e.to_string())?;
+        let v: Vec<Value> = functions::afbj_profile(&b, Profile::Aa, addr).iter().map(block_record).collect();
+        afbj.insert(format!("{addr:#x}"), Value::Array(v));
+    }
+    let sections: Vec<Value> = b
+        .lc
+        .sections
+        .iter()
+        .map(|s| json!({"name": s.full_name(), "addr": s.addr, "size": s.size, "code": s.has_code()}))
+        .collect();
+    let doc = json!({"binary": path, "aflj": list, "afbj": afbj, "sections": sections, "seconds": seconds});
+    let text = doc.to_string();
+    match out.filter(|&p| p != "-") {
+        Some(p) => std::fs::write(p, text).map_err(|e| e.to_string())?,
+        None => println!("{text}"),
+    }
+    eprintln!("{} functions in {seconds:.3}s", table.len());
+    Ok(())
+}
+
+/// One `afbj` record, keys as Rizin prints them.
+pub fn block_record(b: &functions::RzBlock) -> Value {
+    let mut m = serde_json::Map::new();
+    if let Some(j) = b.jump {
+        m.insert("jump".into(), json!(j));
+    }
+    if let Some(f) = b.fail {
+        m.insert("fail".into(), json!(f));
+    }
+    m.insert("opaddr".into(), json!(b.addr));
+    m.insert("addr".into(), json!(b.addr));
+    m.insert("size".into(), json!(b.size));
+    m.insert("inputs".into(), json!(b.inputs));
+    m.insert("outputs".into(), json!(b.outputs));
+    m.insert("ninstr".into(), json!(b.ninstr));
+    m.insert("traced".into(), json!(false));
+    Value::Object(m)
+}

@@ -146,6 +146,7 @@ pub struct MachOBinary {
     known_fns: OnceLock<std::collections::HashSet<u64>>,
     rz_strings: OnceLock<crate::rizin::StringTable>,
     rz_functions: OnceLock<crate::rizin::functions::FunctionTable>,
+    rz_functions_aa: OnceLock<crate::rizin::functions::FunctionTable>,
     rz_xrefs: OnceLock<crate::rizin::axt::XrefTable>,
     data_ptrs: OnceLock<DataPtrIndex>,
 }
@@ -208,6 +209,7 @@ impl MachOBinary {
             known_fns: OnceLock::new(),
             rz_strings: OnceLock::new(),
             rz_functions: OnceLock::new(),
+            rz_functions_aa: OnceLock::new(),
             rz_xrefs: OnceLock::new(),
             data_ptrs: OnceLock::new(),
         };
@@ -606,6 +608,20 @@ impl MachOBinary {
             crate::alloc::release_freed_memory();
             table
         })
+    }
+
+    /// Rizin's `aflj` after the commands of `profile`, built on first use
+    /// (each profile once).
+    pub fn rz_functions_profile(&self, profile: crate::rizin::functions::Profile) -> &crate::rizin::functions::FunctionTable {
+        use crate::rizin::functions::{FunctionTable, Profile};
+        match profile {
+            Profile::Aaa => self.rz_functions(),
+            Profile::Aa => self.rz_functions_aa.get_or_init(|| {
+                let table = FunctionTable::build_profile(self, Profile::Aa);
+                crate::alloc::release_freed_memory();
+                table
+            }),
+        }
     }
 
     /// Every cross-reference as Rizin's `aaa` + `axtj` reports it, built on first use.

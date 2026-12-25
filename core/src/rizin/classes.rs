@@ -155,6 +155,209 @@ fn base_address(lc: &LoadCommands) -> u64 {
     lc.segments.iter().find(|s| s.fileoff == 0 && s.filesize != 0).map_or(0, |s| s.vmaddr)
 }
 
+/// The chained-fixup slots as Rizin patches them, `(file offset, value,
+/// length)` sorted by offset: a rebase holds its target, a bind the address
+/// of its import's slot past the image. Empty without chained fixups.
+pub(super) fn chained_slots(data: &[u8], lc: &LoadCommands) -> Vec<(u64, u64, u8)> {
+    let Some(starts_at) = chained_starts(data, lc) else { return Vec::new() };
+    let mut steps = data.len() as u64 / 2 + 4_194_304;
+    let f = chained(data, lc, starts_at, base_address(lc), &mut steps);
+    f.overlays.iter().map(|o| (o.off, o.val, o.len)).collect()
+}
+
+/// The chained-fixup slots as [`chained_slots`] has them, held compactly
+/// for the emulation: one bit per byte where a rebase starts (its value is
+/// decoded from the file when read), the binds as a sorted list. When the
+/// chained regions overlap it keeps [`chained_slots`]'s list instead.
+#[derive(Default)]
+pub(super) struct Slots {
+    baddr: u64,
+    /// Sorted by start, disjoint.
+    regions: Vec<SlotRegion>,
+    /// `(file offset, value, length)` of the binds no rebase overrides.
+    binds: Vec<(u64, u64, u8)>,
+    /// The distinct slot values at or above the `top` given to [`Slots::new`].
+    past: Vec<u64>,
+    list: Option<Vec<(u64, u64, u8)>>,
+}
+
+struct SlotRegion {
+    start: u64,
+    end: u64,
+    format: u16,
+    max_valid_pointer: u64,
+    /// Bit `o - start`: a rebase starts at file offset `o`.
+    starts: Vec<u64>,
+}
+
+impl SlotRegion {
+    fn rebase_at(&self, o: u64) -> bool {
+        let d = o.wrapping_sub(self.start);
+        o >= self.start && o < self.end && self.starts.get((d >> 6) as usize).is_some_and(|w| w >> (d & 63) & 1 == 1)
+    }
+}
+
+impl Slots {
+    /// The slots of `data`, with the values at or above `top` collected.
+    pub(super) fn new(data: &[u8], lc: &LoadCommands, top: u64) -> Slots {
+        let Some(starts_at) = chained_starts(data, lc) else { return Slots::default() };
+        let baddr = base_address(lc);
+        let size = data.len() as u64;
+        let table = segment_starts(data, lc, starts_at);
+        let mut regions: Vec<SlotRegion> = Vec::new();
+        let mut binds: Vec<(u64, u64, u8)> = Vec::new();
+        let mut past: Vec<u64> = Vec::new();
+        let mut steps = size / 2 + 4_194_304;
+        // The same walk as `chained`, keeping only where rebases start.
+        'segments: for (i, rec) in table.iter().enumerate() {
+            let (Some(st), Some(seg)) = (rec, lc.segments.get(i)) else { continue };
+            let start = seg.fileoff;
+            let end = start.wrapping_add(seg.filesize);
+            if start > size || st.page_size == 0 {
+                continue;
+            }
+            let span = size.min(end).saturating_sub(start);
+            let words = usize::try_from(span.div_ceil(64)).unwrap_or(0);
+            regions.push(SlotRegion {
+                start,
+                end,
+                format: st.format,
+                max_valid_pointer: st.max_valid_pointer,
+                starts: vec![0; words],
+            });
+            let region = regions.len() - 1;
+            let last_page = size.min(end).wrapping_sub(start) / st.page_size;
+            let psize = pointer_size(st.format);
+            let mut page = 0u64;
+            while page <= last_page {
+                let Some(&ps) = st.pages.get(page as usize) else { break };
+                let this = page;
+                page += 1;
+                if ps == 0xffff {
+                    continue;
+                }
+                let mut cur = start.wrapping_add(this.wrapping_mul(st.page_size)).wrapping_add(u64::from(ps));
+                while cur < size && cur < end {
+                    if steps == 0 {
+                        break 'segments;
+                    }
+                    steps -= 1;
+                    let Some(b) = raw(data, cur, psize) else { break };
+                    let v = if psize == 4 { le_u32(b) } else { le_u64(b) };
+                    let Some((d, next, stride)) = decode(st.format, v, baddr, st.max_valid_pointer) else { break };
+                    if cur + psize <= size {
+                        match d {
+                            Decoded::Bind { ordinal } => binds.push((cur, ordinal, psize as u8)),
+                            Decoded::Rebase { value } => {
+                                let d = cur - start;
+                                regions[region].starts[(d >> 6) as usize] |= 1 << (d & 63);
+                                if value >= top {
+                                    past.push(value);
+                                }
+                            }
+                        }
+                    }
+                    if next == 0 {
+                        break;
+                    }
+                    cur = cur.wrapping_add(next * stride);
+                }
+            }
+        }
+        let mut spans: Vec<(u64, u64)> = regions.iter().map(|r| (r.start, r.end)).collect();
+        spans.sort_unstable();
+        let disjoint = spans.iter().all(|&(s, e)| s <= e) && spans.windows(2).all(|w| w[0].1 <= w[1].0);
+        if !disjoint {
+            let list = chained_slots(data, lc);
+            let mut past: Vec<u64> = list.iter().map(|s| s.1).filter(|&v| v >= top).collect();
+            past.sort_unstable();
+            past.dedup();
+            return Slots { list: Some(list), past, ..Slots::default() };
+        }
+        regions.sort_by_key(|r| r.start);
+        // Binds: first per offset, numbered by import in offset order.
+        binds.sort_by_key(|b| b.0);
+        binds.dedup_by_key(|b| b.0);
+        let seg_top = lc.segments.iter().filter(|s| s.initprot != 0).map(|s| s.vmaddr.wrapping_add(s.vmsize)).max().unwrap_or(0);
+        let first = seg_top.wrapping_add(8).wrapping_add(7) & !7;
+        let mut slot_of: HashMap<u64, u64> = HashMap::new();
+        for b in binds.iter_mut() {
+            let n = slot_of.len() as u64;
+            b.1 = *slot_of.entry(b.1).or_insert_with(|| first.wrapping_add(n.wrapping_mul(8)));
+        }
+        let mut slots = Slots { baddr, regions, binds: Vec::new(), past: Vec::new(), list: None };
+        // A rebase overrides a bind at the same offset.
+        binds.retain(|b| !slots.rebase_at(b.0));
+        past.extend(binds.iter().map(|b| b.1).filter(|&v| v >= top));
+        past.sort_unstable();
+        past.dedup();
+        slots.binds = binds;
+        slots.past = past;
+        slots
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.list.as_ref().map_or(self.regions.is_empty() && self.binds.is_empty(), Vec::is_empty)
+    }
+
+    /// The distinct slot values at or above `top`, sorted.
+    pub(super) fn past(&self) -> &[u64] {
+        &self.past
+    }
+
+    fn region(&self, o: u64) -> Option<&SlotRegion> {
+        let i = self.regions.partition_point(|r| r.start <= o);
+        self.regions.get(i.checked_sub(1)?).filter(|r| o < r.end)
+    }
+
+    fn rebase_at(&self, o: u64) -> bool {
+        self.region(o).is_some_and(|r| r.rebase_at(o))
+    }
+
+    /// Some slot starts in `[lo, hi)`.
+    pub(super) fn any_start(&self, lo: u64, hi: u64) -> bool {
+        if let Some(list) = &self.list {
+            let i = list.partition_point(|s| s.0 < lo);
+            return list.get(i).is_some_and(|s| s.0 < hi);
+        }
+        let i = self.binds.partition_point(|b| b.0 < lo);
+        if self.binds.get(i).is_some_and(|b| b.0 < hi) {
+            return true;
+        }
+        (lo..hi).any(|o| self.rebase_at(o))
+    }
+
+    /// The slot covering file offset `o`, as `(offset, value, length)`: the
+    /// one starting last at or before `o`, if it reaches `o`.
+    pub(super) fn get(&self, data: &[u8], o: u64) -> Option<(u64, u64, u8)> {
+        if let Some(list) = &self.list {
+            let i = list.partition_point(|s| s.0 <= o);
+            let s = *list.get(i.checked_sub(1)?)?;
+            return (o - s.0 < u64::from(s.2)).then_some(s);
+        }
+        let rebase = (0..=o.min(7)).map(|k| o - k).find(|&s| self.rebase_at(s));
+        let i = self.binds.partition_point(|b| b.0 <= o);
+        let bind = i.checked_sub(1).map(|i| self.binds[i]).filter(|b| o - b.0 < 8);
+        let s = match (rebase, bind) {
+            (Some(r), Some(b)) if b.0 > r => b,
+            (Some(r), _) => {
+                let region = self.region(r)?;
+                let psize = pointer_size(region.format);
+                let b = raw(data, r, psize)?;
+                let v = if psize == 4 { le_u32(b) } else { le_u64(b) };
+                let Some((Decoded::Rebase { value }, _, _)) = decode(region.format, v, self.baddr, region.max_valid_pointer)
+                else {
+                    return None;
+                };
+                (r, value, psize as u8)
+            }
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        (o - s.0 < u64::from(s.2)).then_some(s)
+    }
+}
+
 /// A patched slot: `len` little-endian bytes of `val` at file offset `off`.
 #[derive(Clone, Copy)]
 struct Overlay {

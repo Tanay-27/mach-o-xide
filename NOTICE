@@ -12,7 +12,9 @@ implementations, written from behavioural specifications of Rizin's
 observable output without reference to Rizin's source code. The
 LATIN1_SCORE weights were fitted to observed string-scan output.
 core/src/rizin/swift.rs is a port of libdemangle's swift.c (MIT licence,
-Copyright (c) 2015-2019 pancake).
+Copyright (c) 2015-2019 pancake); the licence text is in
+core/third_party/libdemangle-swift-LICENSE-MIT (shipped in wheels under the same
+name).
 core/src/rizin/pdf/a64.rs follows Capstone's (BSD-3-Clause,
 https://github.com/capstone-engine/capstone) AArch64 printing, including its
 x29/x30 register aliases; core/src/rizin/pdf/sysregs.rs holds AArch64

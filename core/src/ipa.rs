@@ -43,6 +43,9 @@ pub struct Ipa {
     name_set: HashSet<String>,
     pub bundle_root: String,
     pub alternate_roots: Vec<String>,
+    // Locked with `unwrap_or_else(PoisonError::into_inner)`: every update is one
+    // insert of a finished value, so a panic elsewhere cannot leave a map half
+    // written, and it must not make every later lookup panic too.
     binaries: Mutex<HashMap<String, Arc<MachOBinary>>>,
     failures: Mutex<HashMap<String, String>>,
 }
@@ -209,10 +212,10 @@ impl Ipa {
     /// The analysed binary at `rel`, built once and shared.
     pub fn binary(&self, rel: &str) -> Result<Arc<MachOBinary>> {
         let key = self.zip_name(rel)?;
-        if let Some(b) = self.binaries.lock().unwrap().get(&key) {
+        if let Some(b) = self.binaries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
             return Ok(b.clone());
         }
-        if let Some(e) = self.failures.lock().unwrap().get(&key) {
+        if let Some(e) = self.failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
             return Err(Error::Malformed(e.clone()));
         }
         let built = self.read_limited(&key, None).and_then(MachOBinary::from_bytes);
@@ -220,11 +223,11 @@ impl Ipa {
             Ok(b) => {
                 let b = Arc::new(b);
                 // Another thread may have won the race; keep one copy.
-                let mut map = self.binaries.lock().unwrap();
+                let mut map = self.binaries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 Ok(map.entry(key).or_insert(b).clone())
             }
             Err(e) => {
-                self.failures.lock().unwrap().insert(key, e.to_string());
+                self.failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, e.to_string());
                 Err(e)
             }
         }
@@ -254,7 +257,7 @@ impl Ipa {
         let mut v: Vec<String> = self
             .binaries
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .keys()
             .map(|k| k.strip_prefix(&prefix).unwrap_or(k).to_string())
             .collect();

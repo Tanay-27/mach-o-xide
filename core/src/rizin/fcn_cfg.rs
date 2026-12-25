@@ -57,6 +57,38 @@ pub(super) enum Naming {
     First,
     FromFlag,
     End,
+    /// A `case.<jump>.<n>` function (named by the caller; never returned
+    /// by [`analyse`]).
+    Case,
+}
+
+/// Hashing for code addresses (sets that are only probed, never iterated).
+#[derive(Default, Clone, Copy)]
+pub(super) struct AddrHash;
+
+impl std::hash::BuildHasher for AddrHash {
+    type Hasher = AddrHasher;
+    fn build_hasher(&self) -> AddrHasher {
+        AddrHasher(0)
+    }
+}
+
+pub(super) struct AddrHasher(u64);
+
+impl std::hash::Hasher for AddrHasher {
+    fn finish(&self) -> u64 {
+        // The table indexes by the low bits: bring the well-mixed high
+        // bits down (addresses are multiples of 4).
+        self.0.rotate_left(26)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
 }
 
 /// The result of [`analyse`].
@@ -66,6 +98,10 @@ pub(super) struct Analysed {
     /// The function's address after NOP skipping.
     pub addr: u64,
     pub naming: Naming,
+    /// The switch tables the walk resolved: the indirect jump's address
+    /// and the case targets in table order (duplicates included), in the
+    /// order the walk met them.
+    pub switches: Vec<(u64, Vec<u64>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +121,13 @@ pub(super) struct Code<'a> {
     crypt: Vec<(u64, u64)>,
     /// Sections `(addr, end, name contains "_stubs")`, load order.
     sections: Vec<(u64, u64, bool)>,
+    /// Patched pointer slots.
+    slots: super::classes::Slots,
+    /// `[start, end)` of the import slots past the image the patched
+    /// pointers point at; Rizin maps them (`reloc-targets`) as zeros.
+    targets: (u64, u64),
+    /// `(start, backed, off)` of a map [`Code::word`] reads directly.
+    fast: (u64, u64, u64),
 }
 
 impl<'a> Code<'a> {
@@ -101,7 +144,7 @@ impl<'a> Code<'a> {
             })
             .collect();
         maps.sort_by_key(|m| m.start);
-        let crypt = lc
+        let crypt: Vec<(u64, u64)> = lc
             .encryption
             .iter()
             .filter(|e| e.cryptid != 0)
@@ -109,7 +152,18 @@ impl<'a> Code<'a> {
             .collect();
         let sections =
             lc.sections.iter().map(|s| (s.addr, s.addr.saturating_add(s.size), s.sectname.contains("_stubs"))).collect();
-        Code { data, maps, crypt, sections }
+        // The largest executable map, when it overlaps no other and nothing
+        // is encrypted: its words are read without a lookup.
+        let fast = maps
+            .iter()
+            .enumerate()
+            .filter(|&(i, m)| {
+                m.exec && maps.iter().enumerate().all(|(j, o)| j == i || o.end <= m.start || o.start >= m.end)
+            })
+            .max_by_key(|(_, m)| m.backed)
+            .filter(|_| crypt.is_empty())
+            .map_or((0, 0, 0), |(_, m)| (m.start, m.backed, m.off));
+        Code { data, maps, crypt, sections, slots: super::classes::Slots::default(), targets: (0, 0), fast }
     }
 
     fn map(&self, a: u64) -> Option<(usize, &Map)> {
@@ -133,6 +187,14 @@ impl<'a> Code<'a> {
     /// The little-endian word at `a`: 0 in a segment's zero-fill part,
     /// `0xFFFF_FFFF` where nothing (readable) is.
     pub(super) fn word(&self, a: u64) -> u32 {
+        let (start, backed, off) = self.fast;
+        let d = a.wrapping_sub(start);
+        if d < backed && backed - d >= 4 {
+            // `off + backed` is inside the file (see `Map::backed`).
+            if let Some(b) = usize::try_from(off + d).ok().and_then(|o| self.data.get(o..o + 4)) {
+                return u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+        }
         let Some((_, m)) = self.map(a) else { return INVALID };
         let d = a - m.start;
         if d >= m.backed {
@@ -149,6 +211,111 @@ impl<'a> Code<'a> {
             return INVALID;
         }
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    /// The byte at `a`: 0 in a segment's zero-fill part, `None` where
+    /// nothing (readable) is.
+    /// Reads the patched pointer slots the emulation reads through.
+    pub(super) fn load_slots(&mut self, lc: &LoadCommands) {
+        let top = self.maps.iter().map(|m| m.end).max().unwrap_or(0);
+        let slots = super::classes::Slots::new(self.data, lc, top);
+        // One 8-byte slot per import from just past the image; a value
+        // further out is an unpatched pointer, not an import slot.
+        let past = slots.past();
+        let limit = top.saturating_add(8 * (past.len() as u64 + 1));
+        let (lo, hi) = past.iter().filter(|&&v| v <= limit).fold((u64::MAX, 0), |(l, h), &v| (l.min(v), h.max(v)));
+        self.targets = if lo <= hi { (lo, hi.saturating_add(8)) } else { (0, 0) };
+        self.slots = slots;
+    }
+
+    /// A byte as the emulation reads it: [`Code::byte`], except that a
+    /// segment's zero-fill tail reads the file's bytes past its `filesize`
+    /// where the file has them, and patched pointer slots read their value.
+    pub(super) fn byte_file(&self, a: u64) -> Option<u8> {
+        let Some((_, m)) = self.map(a) else {
+            // Black-box: `px` over the `reloc-targets` map reads zeros.
+            return (self.targets.0 <= a && a < self.targets.1).then_some(0);
+        };
+        let d = a - m.start;
+        let o = m.off.checked_add(d)?;
+        if !self.slots.is_empty() {
+            if let Some((off, val, _)) = self.slots.get(self.data, o) {
+                return Some((val >> (8 * (o - off))) as u8);
+            }
+        }
+        if d < m.backed {
+            return self.byte(a);
+        }
+        let Some(&b) = usize::try_from(o).ok().and_then(|o| self.data.get(o)) else { return Some(0) };
+        if !self.crypt.is_empty() && self.encrypted(o) {
+            return None;
+        }
+        Some(b)
+    }
+
+    /// `n` (at most 8) bytes at `a` as [`Code::byte_file`] reads them,
+    /// little-endian, `fill` for a byte it has none for.
+    pub(super) fn read_file(&self, a: u64, n: u32, fill: u8) -> u64 {
+        // Fast path: inside one map's file-backed part, no patched slot
+        // near, nothing encrypted.
+        if let Some((_, m)) = self.map(a) {
+            let d = a - m.start;
+            let k = u64::from(n);
+            if d.checked_add(k).is_some_and(|e| e <= m.backed) && self.crypt.is_empty() {
+                if let Some(o) = m.off.checked_add(d) {
+                    let near = !self.slots.is_empty() && self.slots.any_start(o.saturating_sub(7), o + k);
+                    let bytes = usize::try_from(o).ok().and_then(|o| self.data.get(o..o.checked_add(n as usize)?));
+                    if let (false, Some(b)) = (near, bytes) {
+                        let mut v = 0u64;
+                        for (i, &x) in b.iter().enumerate() {
+                            v |= u64::from(x) << (8 * i);
+                        }
+                        return v;
+                    }
+                }
+            }
+        }
+        // Nothing mapped at any of the bytes (as for the emulated stack).
+        let e = a.wrapping_add(u64::from(n));
+        if e > a {
+            let i = self.maps.partition_point(|m| m.start < e);
+            if (i == 0 || self.maps[i - 1].end <= a) && (e <= self.targets.0 || self.targets.1 <= a) {
+                return u64::from_le_bytes([fill; 8]) & (u64::MAX >> (64 - 8 * n.clamp(1, 8)));
+            }
+        }
+        let mut v = 0u64;
+        for i in 0..n {
+            let b = self.byte_file(a.wrapping_add(u64::from(i))).unwrap_or(fill);
+            v |= u64::from(b) << (8 * i);
+        }
+        v
+    }
+
+    /// The bytes of `[a, e)` when they are all plain file bytes for
+    /// [`Code::word`] (inside one map's file-backed part, nothing
+    /// encrypted).
+    pub(super) fn plain(&self, a: u64, e: u64) -> Option<&'a [u8]> {
+        let (_, m) = self.map(a)?;
+        let d = a - m.start;
+        if e < a || d.checked_add(e - a)? > m.backed || !self.crypt.is_empty() {
+            return None;
+        }
+        let o = usize::try_from(m.off.checked_add(d)?).ok()?;
+        self.data.get(o..o.checked_add(usize::try_from(e - a).ok()?)?)
+    }
+
+    pub(super) fn byte(&self, a: u64) -> Option<u8> {
+        let (_, m) = self.map(a)?;
+        let d = a - m.start;
+        if d >= m.backed {
+            return Some(0);
+        }
+        let o = m.off.checked_add(d)?;
+        let b = *self.data.get(usize::try_from(o).ok()?)?;
+        if !self.crypt.is_empty() && self.encrypted(o) {
+            return None;
+        }
+        Some(b)
     }
 
     fn in_stubs(&self, a: u64) -> bool {
@@ -227,6 +394,16 @@ impl Class {
     }
 }
 
+/// Whether the instruction `w` at `pc` ends a block walk (any control
+/// transfer other than a call, or no instruction).
+pub(super) fn ends_walk(w: u32, pc: u64, decoder: &InstDecoder) -> bool {
+    w == INVALID
+        || matches!(
+            classify(w, pc, decoder),
+            Class::Ill | Class::Trap | Class::Ret | Class::Invalid | Class::RJmp | Class::Jmp(_) | Class::CJmp(_)
+        )
+}
+
 /// Sign-extends the low `bits` bits of `v`.
 fn sext(v: u32, bits: u32) -> i64 {
     (i64::from(v) << (64 - bits)) >> (64 - bits)
@@ -276,11 +453,33 @@ fn capstone_only(w: u32) -> bool {
     })
 }
 
-fn valid(w: u32, decoder: &InstDecoder) -> bool {
+pub(super) fn valid(w: u32, decoder: &InstDecoder) -> bool {
+    // Decoding is most of the analysis's time and the same words recur:
+    // the last answers per thread, by word. (Every analysis decodes with
+    // the default decoder, so the word alone decides.)
+    const EMPTY: u64 = u64::MAX;
+    thread_local! {
+        static SEEN: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let slot = (w.wrapping_mul(0x9e37_79b1) >> (32 - VALID_BITS)) as usize;
+    let hit = SEEN.with_borrow(|t| t.get(slot).copied().filter(|&e| e != EMPTY && (e >> 1) as u32 == w));
+    if let Some(e) = hit {
+        return e & 1 == 1;
+    }
     let bytes = w.to_le_bytes();
     let mut r = U8Reader::new(&bytes);
-    decoder.decode(&mut r).is_ok() || capstone_only(w)
+    let ok = decoder.decode(&mut r).is_ok() || capstone_only(w);
+    SEEN.with_borrow_mut(|t| {
+        if t.is_empty() {
+            t.resize(1 << VALID_BITS, EMPTY);
+        }
+        t[slot] = (u64::from(w) << 1) | u64::from(ok);
+    });
+    ok
 }
+
+/// Words [`valid`] remembers per thread: `1 << VALID_BITS`.
+const VALID_BITS: u32 = 12;
 
 fn branch_reg(w: u32) -> Class {
     let opc = (w >> 21) & 0xf;
@@ -417,7 +616,8 @@ struct Walk<'c, 'a> {
     credit: i64,
     out: bool,
     stack: Vec<(u64, bool)>,
-    pending: HashSet<u64>,
+    pending: HashSet<u64, AddrHash>,
+    switches: Vec<(u64, Vec<u64>)>,
 }
 
 impl Walk<'_, '_> {
@@ -490,7 +690,7 @@ impl Walk<'_, '_> {
 
     /// The switch-case targets of a table the Lea at `l` (pointer `p`)
     /// starts, for the block under construction `cur`.
-    fn table(&self, l: u64, p: u64, cur: &Block) -> Vec<u64> {
+    fn table(&self, l: u64, p: u64, cur: &Block) -> (u64, Vec<u64>) {
         let code = self.ctx.code;
         let mut jump = None;
         for i in 0..14u64 {
@@ -500,14 +700,14 @@ impl Walk<'_, '_> {
                     jump = Some(a);
                     break;
                 }
-                Class::Jmp(_) | Class::CJmp(_) => return Vec::new(),
+                Class::Jmp(_) | Class::CJmp(_) => return (0, Vec::new()),
                 _ => {}
             }
         }
-        let Some(j) = jump else { return Vec::new() };
+        let Some(j) = jump else { return (0, Vec::new()) };
         let d = p.wrapping_add(i64::from(code.word(p) as i32) as u64);
         if !code.mapped(d) || j.checked_sub(4096).is_some_and(|lo| d < lo) || j.checked_add(4096).is_some_and(|hi| d > hi) {
-            return Vec::new();
+            return (0, Vec::new());
         }
         let mut count: Option<u64> = None;
         if !code.in_stubs(j) {
@@ -540,7 +740,7 @@ impl Walk<'_, '_> {
                 off += 4;
             }
         }
-        let Some(count) = count else { return Vec::new() };
+        let Some(count) = count else { return (0, Vec::new()) };
         let mut out = Vec::new();
         for k in 0..count {
             let Some(at) = p.checked_add(4 * k) else { break };
@@ -554,7 +754,7 @@ impl Walk<'_, '_> {
             }
             out.push(t);
         }
-        out
+        (j, out)
     }
 
     /// Runs one task.
@@ -652,9 +852,13 @@ impl Walk<'_, '_> {
                     break Outcome::Positive;
                 }
                 Class::Lea(p) => {
-                    for t in self.table(a, p, &cur) {
+                    let (j, targets) = self.table(a, p, &cur);
+                    for &t in &targets {
                         cur.cases += 1;
                         self.push(t, foreign);
+                    }
+                    if !targets.is_empty() {
+                        self.switches.push((j, targets));
                     }
                 }
                 _ => {}
@@ -710,7 +914,8 @@ pub(super) fn analyse(ctx: &Ctx, entry: u64) -> Option<Analysed> {
         credit: 0,
         out: false,
         stack: Vec::new(),
-        pending: HashSet::new(),
+        pending: HashSet::default(),
+        switches: Vec::new(),
     };
     let mut naming = Naming::First;
     let mut prev: Option<u64> = None;
@@ -747,7 +952,7 @@ pub(super) fn analyse(ctx: &Ctx, entry: u64) -> Option<Analysed> {
     }
     let mut blocks: Vec<Block> = w.blocks.into_iter().map(|(b, _)| b).collect();
     blocks.sort_unstable_by_key(|b| b.start);
-    Some(Analysed { cfg: Cfg { blocks }, addr: w.addr, naming })
+    Some(Analysed { cfg: Cfg { blocks }, addr: w.addr, naming, switches: w.switches })
 }
 
 /// Function metrics over its blocks.

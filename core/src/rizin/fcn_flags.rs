@@ -119,8 +119,6 @@ pub(super) struct Flags {
     pub roots: Vec<u64>,
     /// Roots listed more than once, sorted and unique.
     pub repeated: Vec<u64>,
-    /// `(address, time)`: when `aa` first analyses each address, by address.
-    pub order: Vec<(u64, u32)>,
     names: Names,
     /// Every live flag, by `(addr, order)`.
     at: Vec<At>,
@@ -221,6 +219,14 @@ impl Flags {
         self.method_at(a).or_else(|| self.by_spaces(a))
     }
 
+    /// The table as `aa` alone sees it: `aaa`'s later steps neither name
+    /// the ObjC selector stubs nor rename methods to their unfiltered
+    /// `method.<class>.<selector>` (class methods keep `method.class.`).
+    pub(super) fn aa_only(&mut self) {
+        self.methods.clear();
+        self.at.retain(|f| f.space != Space::ObjcStubs);
+    }
+
     /// `sym.` + the first symbol recorded at a constructor address.
     pub(super) fn entry_symbol(&self, a: u64) -> Option<String> {
         self.first_symbol.get(&a).map(|s| format!("sym.{s}"))
@@ -272,6 +278,14 @@ impl Table {
         self.starts.push((addr, order));
     }
 
+    /// The addresses with a live imports-space flag, ascending.
+    fn import_addrs(&self) -> Vec<u64> {
+        let mut v: Vec<u64> = self.recs.iter().filter(|r| r.3 && r.2 == Space::Imports).map(|r| r.0).collect();
+        v.par_sort_unstable();
+        v.dedup();
+        v
+    }
+
     /// The lookup index: live names in one buffer, every live flag sorted by
     /// `(addr, order)`, and the addresses with an imports-space flag.
     fn finish(self) -> (Names, Vec<At>, Vec<u64>) {
@@ -315,8 +329,28 @@ impl Names {
     }
 }
 
-/// Builds the flag table of `bin` in Rizin's loading order.
-pub(super) fn build(bin: &MachOBinary) -> Flags {
+/// The flag table of `bin` in Rizin's loading order, up to the classes, with what analysis needs before the
+/// rest of it: the roots, the `aa` order and the import addresses (class,
+/// method and selector-stub flags have names no import flag has, so they
+/// change none of these).
+pub(super) struct Begun {
+    pub entry0: Option<u64>,
+    /// Analysis roots, sorted and unique.
+    pub roots: Vec<u64>,
+    /// Roots listed more than once, sorted and unique.
+    pub repeated: Vec<u64>,
+    /// `(address, time)`: when `aa` first analyses each address, by address.
+    pub order: Vec<(u64, u32)>,
+    /// Every address with an imports-space flag, ascending.
+    pub imports: Vec<u64>,
+    t: Table,
+    first_symbol: HashMap<u64, String>,
+    skipped: Vec<Space>,
+}
+
+/// Sets every flag set before the classes' (which [`classes::icj`] can
+/// read meanwhile); [`Begun::finish`] sets the rest.
+pub(super) fn begin(bin: &MachOBinary) -> Begun {
     let data = bin.data();
     let lc = &bin.lc;
     let base = baddr(lc);
@@ -422,48 +456,6 @@ pub(super) fn build(bin: &MachOBinary) -> Flags {
         t.set_start(a);
     }
 
-    // Classes and methods.
-    let mut methods: HashMap<u64, String> = HashMap::new();
-    for c in classes::icj(bin) {
-        if c.classname.is_empty() {
-            continue;
-        }
-        t.set(name_filter(&format!("class.{}", c.classname)), c.addr, Space::Classes);
-        for m in &c.methods {
-            let Some(sel) = m.name.as_deref() else { continue };
-            methods.entry(m.addr).or_insert_with(|| format!("method.{}.{sel}", c.classname));
-            let n = if m.class_method {
-                format!("method.class.{}.{sel}", c.classname)
-            } else {
-                format!("method.{}.{sel}", c.classname)
-            };
-            t.set(name_filter(&n), m.addr, Space::Classes);
-        }
-    }
-
-    // ObjC selector stubs.
-    let stubs = crate::objc::objc_stubs(&img);
-    if !stubs.is_empty() {
-        let symbol_addrs: HashSet<u64> =
-            t.recs.iter().filter(|r| r.3 && r.2 == Space::Symbols).map(|r| r.0).collect();
-        for (addr, _, sel) in stubs {
-            if symbol_addrs.contains(&addr) {
-                continue;
-            }
-            let mut name = name_filter(&format!("stub.objc_msgSend${sel}"));
-            if t.addr_of(&name).is_some_and(|a| a != addr) {
-                name = format!("{name}.{addr:x}");
-            }
-            t.set(name, addr, Space::ObjcStubs);
-        }
-    }
-
-    let selected = match skipped.len() {
-        0 => None,
-        1 => Some(Space::Symbols),
-        k => Some(skipped[k - 2]),
-    };
-
     // Roots, repeats and the `aa` order.
     let mut all: Vec<u64> = Vec::with_capacity(sym_addrs.len() + starts.len() + ctors.len() + 2);
     all.extend(entry0);
@@ -488,19 +480,69 @@ pub(super) fn build(bin: &MachOBinary) -> Flags {
     order.par_sort_unstable();
     order.dedup_by_key(|p| p.0);
     drop(sym_addrs);
+    let imports = t.import_addrs();
+    Begun { entry0, roots, repeated, order, imports, t, first_symbol, skipped }
+}
+
+impl Begun {
+    /// The whole flag table, given the classes of `bin`.
+    pub(super) fn finish(self, bin: &MachOBinary, classes: Vec<classes::RzClass>) -> Flags {
+    let Begun { entry0, roots, repeated, order: _, imports: early, mut t, first_symbol, skipped } = self;
+    // Classes and methods.
+    let mut methods: HashMap<u64, String> = HashMap::new();
+    for c in classes {
+        if c.classname.is_empty() {
+            continue;
+        }
+        t.set(name_filter(&format!("class.{}", c.classname)), c.addr, Space::Classes);
+        for m in &c.methods {
+            let Some(sel) = m.name.as_deref() else { continue };
+            methods.entry(m.addr).or_insert_with(|| format!("method.{}.{sel}", c.classname));
+            let n = if m.class_method {
+                format!("method.class.{}.{sel}", c.classname)
+            } else {
+                format!("method.{}.{sel}", c.classname)
+            };
+            t.set(name_filter(&n), m.addr, Space::Classes);
+        }
+    }
+
+    // ObjC selector stubs.
+    let stubs = crate::objc::objc_stubs(&bin.image());
+    if !stubs.is_empty() {
+        let symbol_addrs: HashSet<u64> =
+            t.recs.iter().filter(|r| r.3 && r.2 == Space::Symbols).map(|r| r.0).collect();
+        for (addr, _, sel) in stubs {
+            if symbol_addrs.contains(&addr) {
+                continue;
+            }
+            let mut name = name_filter(&format!("stub.objc_msgSend${sel}"));
+            if t.addr_of(&name).is_some_and(|a| a != addr) {
+                name = format!("{name}.{addr:x}");
+            }
+            t.set(name, addr, Space::ObjcStubs);
+        }
+    }
+
+    let selected = match skipped.len() {
+        0 => None,
+        1 => Some(Space::Symbols),
+        k => Some(skipped[k - 2]),
+    };
 
     let (names, at, imports) = t.finish();
+    debug_assert_eq!(imports, early);
     Flags {
         entry0,
         roots,
         repeated,
-        order,
         names,
         at,
         selected,
         first_symbol,
         methods,
         imports,
+    }
     }
 }
 
@@ -538,7 +580,6 @@ mod tests {
             entry0: None,
             roots: vec![],
             repeated: vec![],
-            order: vec![],
             names,
             at,
             selected,

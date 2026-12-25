@@ -2,7 +2,8 @@
 
 Wheels must have, under .dist-info/licenses/: LICENSE (Apache-2.0) and NOTICE
 (the project's), and cpp_demangle-LICENSE-MIT and cpp_demangle-LICENSE-APACHE
-(the vendored, modified cpp_demangle's licence texts); METADATA must list each
+(the vendored, modified cpp_demangle's licence texts) and
+libdemangle-swift-LICENSE-MIT (swift.rs ports libdemangle's swift.c); METADATA must list each
 as License-File and declare Apache-2.0. An sdist must contain
 vendor/cpp_demangle/LICENSE-{MIT,APACHE} and the same files under licenses/.
 
@@ -18,6 +19,7 @@ REQUIRED = {
     "NOTICE": b"cpp_demangle",
     "cpp_demangle-LICENSE-MIT": b"Permission is hereby granted",
     "cpp_demangle-LICENSE-APACHE": b"Apache License",
+    "libdemangle-swift-LICENSE-MIT": b"Copyright (c) 2015-2019 pancake",
 }
 
 
@@ -45,9 +47,10 @@ def check_sdist(path: str) -> list[str]:
     with tarfile.open(path) as t:
         names = t.getnames()
     errors = []
-    for vendored in ("LICENSE-MIT", "LICENSE-APACHE"):
-        if not any(n.endswith("/vendor/cpp_demangle/" + vendored) for n in names):
-            errors.append(f"{path}: no vendor/cpp_demangle/{vendored}")
+    for vendored in ("vendor/cpp_demangle/LICENSE-MIT", "vendor/cpp_demangle/LICENSE-APACHE",
+                     "core/third_party/libdemangle-swift-LICENSE-MIT"):
+        if not any(n.endswith("/" + vendored) for n in names):
+            errors.append(f"{path}: no {vendored}")
     for req in REQUIRED:
         if not any(n.endswith("/licenses/" + req) for n in names):
             errors.append(f"{path}: no licenses/{req} (wheels built from it would lack it)")

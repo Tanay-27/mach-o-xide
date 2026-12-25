@@ -6,6 +6,7 @@
 //!   spike dis <macho> <hex addr> [n]    annotated disassembly
 //!   spike rzafl <macho> [out.json] [a,b] Rizin-style aflj (+ afij at hex addrs) as JSON
 //!   spike rzaxt <macho> [out.json]      Rizin-style axtj at hex addrs on stdin (rzaxt.rs)
+//!   spike rzaa <macho> [out] [a,b]      the aa-only profile's aflj (+ afbj at hex addrs) as JSON
 
 mod rzafl;
 mod rzaxt;
@@ -16,7 +17,7 @@ use std::time::Instant;
 use machoxide_core::{Ipa, MachOBinary, disasm};
 
 fn usage() -> ! {
-    eprintln!("usage: spike stats <macho> | ipa <ipa> [threads] | strx <macho> <substring> | icj <macho> | dis <macho> <addr> [n] | fuzz <macho> <iterations> [seed]");
+    eprintln!("usage: spike stats <macho> | ipa <ipa> [threads] | strx <macho> <substring> | icj <macho> | dis <macho> <addr> [n] | rzaa <macho> [out] [addrs] | fuzz <macho> <iterations> [seed]");
     std::process::exit(2)
 }
 
@@ -52,6 +53,9 @@ fn main() {
         Some("rzafl") if (2..=4).contains(&args.len()) => {
             rzafl::run(&args[1], args.get(2).map(String::as_str), args.get(3).map(String::as_str)).unwrap_or_else(|e| die(e))
         }
+        Some("rzaa") if (2..=4).contains(&args.len()) => {
+            rzafl::aa(&args[1], args.get(2).map(String::as_str), args.get(3).map(String::as_str)).unwrap_or_else(|e| die(e))
+        }
         Some("rzafb") if args.len() == 3 => rzafl::blocks(&args[1], &args[2]).unwrap_or_else(|e| die(e)),
         Some("rzaxt") if (2..=3).contains(&args.len()) => rzaxt::run(&args[1], args.get(2).map(String::as_str)).unwrap_or_else(|e| die(e)),
         Some("rzaxtptr") if args.len() == 2 => rzaxt::ptr(&args[1]).unwrap_or_else(|e| die(e)),
@@ -60,6 +64,27 @@ fn main() {
             rzpdf::run(&args[1], args.get(2).map(String::as_str), args.get(3).is_some_and(|a| a == "xrefs")).unwrap_or_else(|e| die(e))
         }
         Some("rzpdf-words") if args.len() == 4 => rzpdf::words(&args[1], &args[2], &args[3]).unwrap_or_else(|e| die(e)),
+        Some("rzemudeps") if args.len() == 2 => {
+            let b = MachOBinary::open(&args[1]).unwrap_or_else(|e| die(e));
+            for (f, p, t, m) in machoxide_core::rizin::functions::emulated_deps(&b) {
+                println!("{f:#x} {p:#x} {t:#x} {m:#x}");
+            }
+        }
+        Some("rzemu") if args.len() == 2 => {
+            let b = MachOBinary::open(&args[1]).unwrap_or_else(|e| die(e));
+            for (f, p, t) in machoxide_core::rizin::functions::emulated_jumps(&b) {
+                println!("{f:#x} {p:#x} {t:#x}");
+            }
+        }
+        Some("rzemutrace") if args.len() == 3 => {
+            let b = MachOBinary::open(&args[1]).unwrap_or_else(|e| die(e));
+            for a in args[2].split(',') {
+                let addr = u64::from_str_radix(a.trim_start_matches("0x"), 16).unwrap_or_else(|_| usage());
+                for (p, x) in machoxide_core::rizin::functions::emulated_accesses(&b, addr) {
+                    println!("{addr:#x} {p:#x} {x:#x}");
+                }
+            }
+        }
         Some("rzafltime") if args.len() == 2 => rzafl::time(&args[1]).unwrap_or_else(|e| die(e)),
         Some("rzdem") if args.len() == 2 => rzafl::demangle(&args[1]).unwrap_or_else(|e| die(e)),
         Some("check") if args.len() == 2 => {
@@ -282,6 +307,14 @@ fn exercise(data: Vec<u8>, verbose: bool) -> Result<(), machoxide_core::Error> {
     let _ = machoxide_core::rizin::functions::aflj(&b);
     let _ = machoxide_core::rizin::functions::afij(&b, b.lc.image_base() + 0x4000);
     step("rz_aflj");
+    {
+        use machoxide_core::rizin::functions::{Profile, afbj_profile, aflj_profile};
+        let fns = aflj_profile(&b, Profile::Aa);
+        for f in fns.iter().take(3) {
+            let _ = afbj_profile(&b, Profile::Aa, f.offset);
+        }
+    }
+    step("rz_aflj_aa");
     let _ = machoxide_core::rizin::axt::axtj(&b, b.lc.image_base() + 0x4000);
     if let Some(f) = b.functions.first() {
         let _ = machoxide_core::rizin::axt::axtj(&b, f.addr);

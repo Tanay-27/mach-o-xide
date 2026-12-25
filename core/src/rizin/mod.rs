@@ -11,6 +11,7 @@
 pub mod axt;
 pub mod classes;
 pub mod demangle;
+mod emu;
 mod fcn_cfg;
 mod fcn_flags;
 pub mod functions;

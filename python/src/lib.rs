@@ -536,11 +536,46 @@ impl PyMachO {
         PyRzClasses { table: Arc::new(table) }
     }
 
-    /// Rizin `aflj`: every function, as a list of dicts.
-    fn rz_aflj<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    /// Rizin `aflj`: every function, as a list of dicts. `profile` picks the
+    /// analysis reproduced: `"aaa"` (default) or `"aa"` (Rizin's `aa` alone,
+    /// run to completion: for a quick check of the functions `aa` finds).
+    #[pyo3(signature = (profile="aaa"))]
+    fn rz_aflj<'py>(&self, py: Python<'py>, profile: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let p = parse_profile(profile)?;
         let b = self.inner.clone();
-        let fns = py.detach(move || machoxide_core::rizin::functions::aflj(&b));
+        let fns = py.detach(move || machoxide_core::rizin::functions::aflj_profile(&b, p));
         fns.iter().map(|f| rz_function_dict(py, f)).collect()
+    }
+
+    /// Rizin `afbj @ addr`: the basic blocks of the function starting at
+    /// `addr`, in address order, as Rizin's dicts (`jump`/`fail` only when
+    /// the edge exists); empty when no function starts there. `profile` as
+    /// in `rz_aflj`.
+    #[pyo3(signature = (addr, profile="aaa"))]
+    fn rz_afbj<'py>(&self, py: Python<'py>, addr: u64, profile: &str) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let p = parse_profile(profile)?;
+        let b = self.inner.clone();
+        let blocks = py.detach(move || machoxide_core::rizin::functions::afbj_profile(&b, p, addr));
+        blocks
+            .iter()
+            .map(|k| {
+                let d = PyDict::new(py);
+                if let Some(j) = k.jump {
+                    d.set_item("jump", j)?;
+                }
+                if let Some(f) = k.fail {
+                    d.set_item("fail", f)?;
+                }
+                d.set_item("opaddr", k.addr)?;
+                d.set_item("addr", k.addr)?;
+                d.set_item("size", k.size)?;
+                d.set_item("inputs", k.inputs)?;
+                d.set_item("outputs", k.outputs)?;
+                d.set_item("ninstr", k.ninstr)?;
+                d.set_item("traced", false)?;
+                Ok(d)
+            })
+            .collect()
     }
 
     /// Rizin `axtj @ addr`: references to `addr` as `{from, to, type}` dicts,
@@ -1210,6 +1245,16 @@ impl PyRzClasses {
     fn memory_bytes(&self) -> usize {
         let t = &self.table;
         t.text.capacity() + (t.ends.capacity() + t.first.capacity()) * std::mem::size_of::<usize>()
+    }
+}
+
+/// The analysis profile named by `rz_aflj` / `rz_afbj`'s `profile`.
+fn parse_profile(name: &str) -> PyResult<machoxide_core::rizin::functions::Profile> {
+    use machoxide_core::rizin::functions::Profile;
+    match name {
+        "aaa" => Ok(Profile::Aaa),
+        "aa" => Ok(Profile::Aa),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(format!("unknown analysis profile {name:?} (expected \"aaa\" or \"aa\")"))),
     }
 }
 
