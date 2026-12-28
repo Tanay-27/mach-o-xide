@@ -26,7 +26,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FIELDS = ["name", "size", "realsz", "cc", "nbbs", "edges", "type", "nargs"]
+FIELDS = ["name", "size", "realsz", "cc", "nbbs", "edges", "type", "nargs", "signature"]
 FAMILIES = ["sym.imp.", "sym.func.", "sym.", "method.", "fcn.", "stub.", "entry", "main", "other"]
 
 

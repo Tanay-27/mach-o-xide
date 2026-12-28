@@ -70,6 +70,9 @@ def check_synthetic() -> None:
         rz = m.rz_strings()
         assert len(rz) >= 1
         assert len(m.rz_functions()) >= 1
+        afij = m.rz_afij(BASE + TEXT_OFF)
+        assert afij and all(f["signature"] == f["name"] + "();" for f in afij), afij
+        assert isinstance(m.rz_axtj(BASE + CSTR_OFF), list)
         m.prewarm()
         print(f"synthetic ok: {len(strings)} string(s), {m.function_count} function(s), refs {refs}")
 

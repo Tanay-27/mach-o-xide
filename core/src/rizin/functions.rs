@@ -12,8 +12,12 @@
 //! - emulation: the computed target of every `br` in a function's blocks
 //!   ([`super::emu`]) not inside a function yet, unless it moves with what
 //!   unmapped memory reads as or what a call returns;
-//! - plus the functions our own index knows (exports, Objective-C method
-//!   implementations), which are real functions Rizin may miss.
+//! - plus the functions our own index knows, which are real functions
+//!   Rizin may miss: exports and Objective-C selector stubs as `aa` roots,
+//!   Objective-C method implementations last, where no function is yet
+//!   (Rizin makes a method only where `aac` or `aap` finds it, so as a
+//!   root a method would hold code those split off, as Rizin's
+//!   `sub sp, sp, #n` prelude hits right after a method's register saves).
 //!
 //! Names follow `__core_analysis_fcn` ([`super::fcn_cfg::Naming`]): the
 //! class method or flag at the entry, renamed after the flag (or
@@ -52,7 +56,14 @@
 //! - `nargs` is 0, except for functions found by emulation, where it counts
 //!   the stack slots above the entry stack pointer the walk reads, as
 //!   Rizin's variable analysis does there; elsewhere it comes from type
-//!   propagation, not reproduced.
+//!   propagation, not reproduced. `signature` is `name(args);` with those
+//!   slots as `unknown_t arg_<offset>h` (Rizin's types from type matching,
+//!   `const char *` for a string argument, are not reproduced).
+//! - A method whose tail jump reaches a stub `aa` has not made a function
+//!   yet is named after its class (`method.<class>.<selector>`, the
+//!   category unfiltered), otherwise after its flag
+//!   (`method.class.<class>.<selector>` for class methods); see
+//!   [`walked_into_stubs`].
 //!
 //! [`Profile::Aa`] is Rizin's `aa` alone, run to completion, for a quick
 //! check of the functions `aa` finds. It stops after `aa`: the
@@ -72,7 +83,7 @@ use yaxpeax_arm::armv8::a64::InstDecoder;
 
 use super::fcn_cfg::{self, AddrHash, Block, Code, Ctx, Naming};
 use super::fcn_flags::{self, Flags};
-use crate::binary::MachOBinary;
+use crate::binary::{MachOBinary, NameSource};
 use crate::macho::Section;
 
 /// `analysis.prelude.limit`: `aap` skips executable maps this large.
@@ -116,6 +127,9 @@ pub struct RzFunction {
     pub edges: u32,
     pub ebbs: u32,
     pub nargs: u32,
+    /// Rizin's `signature`: `name(args);`, the arguments being the stack
+    /// slots `nargs` counts, as `unknown_t arg_<offset>h` by offset.
+    pub signature: String,
     pub minbound: u64,
     pub maxbound: u64,
 }
@@ -138,6 +152,11 @@ impl CodeRanges {
 /// targets in a code section whose first word is not zero and that `keep`
 /// accepts.
 fn bl_calls(code: &Code, ranges: &CodeRanges, keep: impl Fn(u64) -> bool + Sync) -> Vec<(u64, u64)> {
+    branch_sites(code, ranges, false, keep)
+}
+
+/// [`bl_calls`], with plain `b` as well when `with_b`.
+fn branch_sites(code: &Code, ranges: &CodeRanges, with_b: bool, keep: impl Fn(u64) -> bool + Sync) -> Vec<(u64, u64)> {
     let mut chunks: Vec<(u64, u64)> = Vec::new();
     for &(lo, hi) in &ranges.0 {
         let mut a = (lo + 3) & !3;
@@ -148,7 +167,7 @@ fn bl_calls(code: &Code, ranges: &CodeRanges, keep: impl Fn(u64) -> bool + Sync)
         }
     }
     let bl = |pc: u64, ins: u32| -> Option<(u64, u64)> {
-        if ins & 0xfc00_0000 != 0x9400_0000 {
+        if ins & 0xfc00_0000 != 0x9400_0000 && !(with_b && ins & 0xfc00_0000 == 0x1400_0000) {
             return None;
         }
         let imm = ((u64::from(ins & 0x03ff_ffff) << 38) as i64) >> 36;
@@ -179,6 +198,146 @@ fn bl_calls(code: &Code, ranges: &CodeRanges, keep: impl Fn(u64) -> bool + Sync)
             out
         })
         .collect()
+}
+
+/// A method whose walk ends in a tail jump to a stub (`b T`, where `T`'s
+/// code runs straight to a `br`) that is not yet a function when `aa`
+/// analyses the method, and that no earlier walk has reached, is walked on
+/// into the stub's code. Its first round then ends at the stub's `br`, and
+/// the method keeps the name its class gives it (`method.<class>.<sel>`)
+/// rather than its flag's (class methods' flags are `method.class.*`,
+/// category names are filtered). The stub's code leaves the method once the
+/// stub becomes a function, so only the name changes. `T` exists when `aa`
+/// reached it earlier: its own analysis time, that of the root before a
+/// `b T` elsewhere, or that of a normally ended function calling it.
+fn walked_into_stubs(fns: &mut [Func], store: &Store, code: &Code, ranges: &CodeRanges, order: &[(u64, u32)], flags: &Flags) {
+    let time = |a: u64| order.binary_search_by_key(&a, |p| p.0).map_or(u32::MAX - 1, |i| order[i].1);
+    let is_entry = |a: u64| fns.binary_search_by_key(&a, |f| f.addr).is_ok();
+    // Straight-line code ending in `br` within a stub's length.
+    let stub_like = |t: u64| {
+        for k in 0..8 {
+            let w = code.word(t.wrapping_add(4 * k));
+            if is_br(w) {
+                return true;
+            }
+            // Any other control transfer (b/bl, b.cond, cbz/tbz, ret/blr)
+            // or a trap: not a stub.
+            if w & 0x7c00_0000 == 0x1400_0000
+                || w & 0xff00_0010 == 0x5400_0000
+                || w & 0x7c00_0000 == 0x3400_0000
+                || w & 0xfe00_0000 == 0xd600_0000
+                || w & 0xff00_0000 == 0xd400_0000
+                || w == 0
+            {
+                return false;
+            }
+        }
+        false
+    };
+    // (function index, stub) for every candidate tail jump.
+    let cands: Vec<(usize, u64)> = fns
+        .par_iter()
+        .enumerate()
+        .filter(|(_, f)| f.naming == Naming::FromFlag && flags.method_at(f.raw).is_some())
+        .flat_map_iter(|(i, f)| {
+            store
+                .blocks(f.span)
+                .iter()
+                .map(Packed::block)
+                .filter(|b| b.end > b.start && code.word(b.end - 4) & 0xfc00_0000 == 0x1400_0000)
+                .filter(|b| b.jump != f.addr && is_entry(b.jump) && stub_like(b.jump))
+                .map(move |b| (i, b.jump))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if cands.is_empty() {
+        return;
+    }
+    let mut targets: Vec<u64> = cands.iter().map(|c| c.1).collect();
+    targets.par_sort_unstable();
+    targets.dedup();
+    // The earliest time `aa` reaches each target.
+    let mut reached: Vec<u32> = targets.iter().map(|&t| time(t)).collect();
+    let sites = branch_sites(code, ranges, true, |t| targets.binary_search(&t).is_ok());
+    for (site, t) in sites {
+        let i = order.partition_point(|p| p.0 <= site);
+        if i == 0 {
+            continue;
+        }
+        let (root, at) = order[i - 1];
+        // A call makes its target a function only once the walk of the
+        // function calling it ended normally; a jump walks on into it.
+        if code.word(site) & 0xfc00_0000 == 0x9400_0000
+            && !fns.binary_search_by_key(&root, |f| f.addr).is_ok_and(|k| fns[k].naming == Naming::End)
+        {
+            continue;
+        }
+        if let Ok(k) = targets.binary_search(&t) {
+            reached[k] = reached[k].min(at);
+        }
+    }
+    let first: Vec<usize> = cands
+        .into_iter()
+        .filter(|&(i, t)| {
+            let k = targets.binary_search(&t).unwrap_or(0);
+            reached[k] >= time(fns[i].raw)
+        })
+        .map(|c| c.0)
+        .collect();
+    for i in first {
+        fns[i].naming = Naming::First;
+    }
+}
+
+/// The references of computed branches `(br, target)`, as
+/// `(to, from, kind)` sorted and unique (see
+/// [`FunctionTable::computed_xrefs_to`]). The instruction that computed
+/// the register is looked for in the straight-line code just before the
+/// `br`, through register copies and over calls.
+fn computed_xrefs(code: &Code, mut jumps: Vec<(u64, u64)>) -> Vec<(u64, u64, &'static str)> {
+    jumps.sort_unstable();
+    jumps.dedup();
+    let mut out = Vec::with_capacity(jumps.len() * 2);
+    for (br, t) in jumps {
+        out.push((t, br, "CODE"));
+        let mut reg = (code.word(br) >> 5) & 31;
+        let mut a = br;
+        for _ in 0..16 {
+            let Some(p) = a.checked_sub(4) else { break };
+            a = p;
+            let w = code.word(a);
+            // A call leaves the registers as they are (the emulation's
+            // view); any other control transfer: the code before is
+            // another path's.
+            if w & 0xfc00_0000 == 0x9400_0000 {
+                continue;
+            }
+            if w & 0x1c00_0000 == 0x1400_0000 {
+                break;
+            }
+            // `mov xd, xm` only copies: the value comes from before.
+            if w & 0xffe0_ffe0 == 0xaa00_03e0 && w & 31 == reg {
+                reg = (w >> 16) & 31;
+                continue;
+            }
+            // Data processing (immediate: op0 100x; register: x101) writes
+            // Rd in bits 0-4; anything else writing the register (a load)
+            // ends the search without a reference.
+            let dp = w & 0x1c00_0000 == 0x1000_0000 || w & 0x0e00_0000 == 0x0a00_0000;
+            if dp && w & 31 == reg {
+                if a != br {
+                    out.push((t, a, "DATA"));
+                }
+                break;
+            }
+            if !dp && w & 0x0a00_0000 == 0x0800_0000 && w & 31 == reg {
+                break;
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// What the build computes before it needs the whole flag table.
@@ -215,57 +374,26 @@ fn early_calls<'a>(
         budget,
         decoder: InstDecoder::default(),
     };
-    // aa: roots, plus the functions our index knows. (NOP skipping
-    // looks at no import.)
-    // (`aa` alone has only its own roots: what our index adds, Rizin
-    // finds by `aac`, if at all.)
-    // Both lists are sorted: merged (in parallel, by slices of the roots'
-    // values), not sorted again.
-    let known = if full { &bin.functions[..] } else { &[] };
-    let in_code = |v: &mut Vec<u64>| {
-        // Sorted: the ranges are walked along.
-        let mut r = 0;
-        v.retain(|&a| {
-            while r < ranges.0.len() && ranges.0[r].1 <= a {
-                r += 1;
-            }
-            a != 0 && r < ranges.0.len() && ranges.0[r].0 <= a
-        });
-    };
-    let raw: Vec<u64> = if known.is_sorted_by_key(|f| f.addr) {
-        let a = &begun.roots;
-        let cut = |i: usize| if i == 0 { 0 } else { known.partition_point(|f| f.addr < a[i]) };
-        let step = MERGE_CHUNK.max(1);
-        let starts: Vec<usize> = (0..a.len().div_ceil(step).max(1)).map(|k| k * step).collect();
-        let parts: Vec<Vec<u64>> = starts
-            .par_iter()
-            .map(|&i| {
-                let end = (i + step).min(a.len());
-                let (a, b) = (&a[i.min(end)..end], &known[cut(i)..if end == begun.roots.len() { known.len() } else { cut(end) }]);
-                let mut v = Vec::with_capacity(a.len() + b.len());
-                let (mut i, mut j) = (0, 0);
-                while i < a.len() || j < b.len() {
-                    if j == b.len() || (i < a.len() && a[i] <= b[j].addr) {
-                        v.push(a[i]);
-                        i += 1;
-                    } else {
-                        v.push(b[j].addr);
-                        j += 1;
-                    }
-                }
-                v.dedup();
-                in_code(&mut v);
-                v
-            })
-            .collect();
-        parts.concat()
-    } else {
-        let mut v: Vec<u64> = begun.roots.iter().copied().chain(known.iter().map(|f| f.addr)).collect();
-        v.par_sort_unstable();
-        v.dedup();
-        in_code(&mut v);
-        v
-    };
+    // aa: the roots, plus the functions our index knows other than
+    // Objective-C methods (selector stubs, which Rizin makes right after
+    // `aa`). (NOP skipping looks at no import.) The methods come after
+    // `aap` ([`known_functions`]): as `aa` roots they would hold the code
+    // `aac` and `aap` find functions in, and Rizin makes a method only
+    // where one of those finds it. (`aa` alone has only its own roots.)
+    let mut raw: Vec<u64> = begun.roots.clone();
+    if full {
+        raw.extend(bin.functions.iter().filter(|f| f.source != NameSource::Objc).map(|f| f.addr));
+        raw.par_sort_unstable();
+        raw.dedup();
+    }
+    // Sorted: the ranges are walked along.
+    let mut r = 0;
+    raw.retain(|&a| {
+        while r < ranges.0.len() && ranges.0[r].1 <= a {
+            r += 1;
+        }
+        a != 0 && r < ranges.0.len() && ranges.0[r].0 <= a
+    });
     let mut entries: Vec<u64> = raw.par_iter().map(|&r| fcn_cfg::skip_nops(&plain, r)).collect();
     entries.par_sort_unstable();
     entries.dedup();
@@ -446,8 +574,12 @@ pub struct FunctionTable {
     /// maximum of `end`.
     wide: Vec<(u64, u64, u32)>,
     wide_prefix_end: Vec<u64>,
-    /// `(offset, nargs)` of the functions with a nonzero `nargs`, sorted.
-    nargs: Vec<(u64, u32)>,
+    /// `(offset, stack argument offsets)` of the functions with stack
+    /// arguments, sorted.
+    nargs: Vec<(u64, Box<[u64]>)>,
+    /// References the emulation's computed branches make, as
+    /// `(to, from, kind)` sorted (see [`FunctionTable::computed_xrefs_to`]).
+    computed: Vec<(u64, u64, &'static str)>,
     model: Model,
 }
 
@@ -707,12 +839,12 @@ impl FunctionTable {
             let mut times = aa_times(&fns, &index, &order, &calls);
             let ct = CallTimes { code: &code, ranges: &ranges, order: &order };
             let old = fns.len();
-            let (cases, redone) = apply_cases(&mut fns, &mut store, &switches, &mut entries, &base, &ct, &times);
+            let (cases, redone, takes) = apply_cases(&mut fns, &mut store, &switches, &mut entries, &base, &ct, &times);
             times.extend(cases.iter().map(|c| c.time));
             if !cases.is_empty() {
                 index.replace(&fns, &store, &redone, old);
             }
-            first_owner(&mut fns, &mut store, &base, &entries, &times, index);
+            first_owner(&mut fns, &mut store, &base, &entries, &times, &takes, &switches, index);
             in_order(&mut fns, old);
             cases.into_iter().map(|c| (c.addr, c.name)).collect()
         } else {
@@ -721,7 +853,7 @@ impl FunctionTable {
             let times: Vec<(u32, u32)> = fns.par_iter().map(|f| (time(f.raw), 0)).collect();
             let ct = CallTimes { code: &code, ranges: &ranges, order: &order };
             let old = fns.len();
-            let (cases, _) = apply_cases(&mut fns, &mut store, &switches, &mut entries, &base, &ct, &times);
+            let (cases, _, _) = apply_cases(&mut fns, &mut store, &switches, &mut entries, &base, &ct, &times);
             in_order(&mut fns, old);
             cases.into_iter().map(|c| (c.addr, c.name)).collect()
         };
@@ -894,7 +1026,10 @@ impl FunctionTable {
                     )
                 },
             );
-            if !made.is_empty() {
+            let mut take = |(made, own): (Vec<Func>, Store), fns: &mut Vec<Func>, store: &mut Store, entries: &mut Vec<u64>| {
+                if made.is_empty() {
+                    return;
+                }
                 let seg = store.append(own.segs);
                 let n = fns.len();
                 entries.extend(made.iter().map(|f| f.addr));
@@ -904,13 +1039,23 @@ impl FunctionTable {
                     f.span.seg += seg;
                     f
                 }));
-                jumps.extend(emulated_jumps_of(&fns[n..], &store, &code, &ranges));
-                old.add(&fns[n..], &store);
-            }
+                jumps.extend(emulated_jumps_of(&fns[n..], store, &code, &ranges));
+                old.add(&fns[n..], store);
+            };
+            take((made, own), &mut fns, &mut store, &mut entries);
+            // Then the Objective-C methods our index knows where no
+            // function is yet: Rizin makes none there, but they are real
+            // functions. Made last, they take no code from the functions
+            // Rizin makes.
+            let known = known_functions(bin, &fns, &store, &entries, &ranges, &base);
+            take(known, &mut fns, &mut store, &mut entries);
             (jumps, old)
         });
         // Offset order (offsets are distinct by now).
         fns.par_sort_unstable_by_key(|f| f.addr);
+        if full {
+            walked_into_stubs(&mut fns, &store, &code, &ranges, &order, &flags);
+        }
         let mut subs: HashMap<u64, String> = HashMap::new();
         // The emulation's functions, kept apart (`fns` is not grown).
         let mut late: Vec<Func> = Vec::new();
@@ -918,6 +1063,8 @@ impl FunctionTable {
             Naming::Case => case_names.get(&f.addr).cloned().unwrap_or_else(|| fcn_name(f.addr)),
             _ => function_name(&flags, &moved, f),
         };
+        // `(br, target)` of every branch the emulation computed.
+        let mut computed: Vec<(u64, u64)> = Vec::new();
         let named = match emulation {
             None => name_chunks(&fns, name_of),
             Some((jumps, mut old)) => {
@@ -941,6 +1088,7 @@ impl FunctionTable {
                             let n = late.len();
                             let ctx = EmuCtx { entries: &entries, code: &code, base: &base, stub_names: &stub_names };
                             let jumps = first.take().unwrap_or_else(|| emulated_jumps_of(&late[from..], &store, &code, &ranges));
+                            computed.extend(jumps.iter().map(|j| (j.1, j.2)));
                             emulated_functions(jumps, &mut late, &mut store, &mut old, &ctx, &mut subs);
                             if late.len() == n {
                                 break;
@@ -954,13 +1102,13 @@ impl FunctionTable {
             }
         };
         // Stack arguments of the functions found by emulation.
-        let mut nargs: Vec<(u64, u32)> = late
+        let mut nargs: Vec<(u64, Box<[u64]>)> = late
             .par_iter()
             .with_min_len(EMU_MIN_LEN)
             .map(|f| (f.addr, stack_args(&code, &base.decoder, f.addr, store.blocks(f.span))))
-            .filter(|p| p.1 != 0)
+            .filter(|p| !p.1.is_empty())
             .collect();
-        nargs.par_sort_unstable();
+        nargs.par_sort_unstable_by_key(|p| p.0);
         let mut model = Model { entries, imports, order, stored: Stored::default(), raws: Vec::new() };
 
         // Offset order. The blocks are only needed for the metrics, so they
@@ -1072,7 +1220,22 @@ impl FunctionTable {
                 hi
             })
             .collect();
-        FunctionTable { rows, names: text, by_name, prefix_end, by_min, by_min_prefix_max, wide, wide_prefix_end, nargs, model }
+        let computed = computed_xrefs(&code, computed);
+        FunctionTable { rows, names: text, by_name, prefix_end, by_min, by_min_prefix_max, wide, wide_prefix_end, nargs, computed, model }
+    }
+
+    /// The references to `addr` the emulation's computed branches make
+    /// (none outside `aaa`), ordered by `from`: `CODE` from the `br` to
+    /// its target, and `DATA` from the instruction that computed the
+    /// register (an arithmetic or logical one; a target loaded from memory
+    /// gets none, the load's own reference being to the slot).
+    pub fn computed_xrefs_to(&self, addr: u64) -> Vec<super::axt::RzXref> {
+        let lo = self.computed.partition_point(|c| c.0 < addr);
+        self.computed[lo..]
+            .iter()
+            .take_while(|c| c.0 == addr)
+            .map(|c| super::axt::RzXref { from: c.1, to: addr, kind: c.2 })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -1096,11 +1259,22 @@ impl FunctionTable {
         self.rows[i].maxbound - self.rows[i].minbound
     }
 
+    /// The stack argument offsets of row `i` (empty for most functions).
+    fn args(&self, i: usize) -> &[u64] {
+        let r = &self.rows[i];
+        if !r.emulated {
+            return &[];
+        }
+        self.nargs.binary_search_by_key(&r.offset, |p| p.0).map_or(&[], |k| &self.nargs[k].1)
+    }
+
     pub fn get(&self, i: usize) -> RzFunction {
         let r = &self.rows[i];
+        let name = self.name(i);
+        let args = self.args(i);
         RzFunction {
             offset: r.offset,
-            name: self.name(i).to_string(),
+            name: name.to_string(),
             size: r.maxbound - r.minbound,
             realsz: r.realsz,
             noreturn: false,
@@ -1117,11 +1291,8 @@ impl FunctionTable {
             nbbs: r.nbbs,
             edges: r.edges,
             ebbs: r.ebbs,
-            nargs: if r.emulated {
-                self.nargs.binary_search_by_key(&r.offset, |p| p.0).map_or(0, |k| self.nargs[k].1)
-            } else {
-                0
-            },
+            nargs: args.len() as u32,
+            signature: signature(name, args),
             minbound: r.minbound,
             maxbound: r.maxbound,
         }
@@ -1378,12 +1549,14 @@ fn aa_callees(
     // The calls by site.
     let mut by_site: Vec<(u64, u64)> = calls.to_vec();
     by_site.par_sort_unstable();
-    // A call to an address within the calling function's bounds makes no
-    // function (`blocks` is sorted by start).
+    // A call to an address inside one of the calling function's blocks
+    // makes no function; one into a gap between its blocks does
+    // (`blocks` is sorted by start).
     let targets_in = |blocks: &[Packed]| -> Vec<u64> {
-        let lo = blocks.first().map_or(0, |b| b.start);
-        let hi = blocks.iter().map(Packed::end).max().unwrap_or(0);
-        let own = |t: u64| lo <= t && t < hi;
+        let own = |t: u64| {
+            let k = blocks.partition_point(|b| b.start <= t);
+            k > 0 && t < blocks[k - 1].end()
+        };
         let mut out = Vec::new();
         for b in blocks {
             let lo = by_site.partition_point(|c| c.0 < b.start);
@@ -1392,7 +1565,10 @@ fn aa_callees(
         out
     };
     let mut seen: HashSet<u64> = raw.iter().copied().collect();
-    let mut todo: Vec<u64> = fns.par_iter().flat_map_iter(|f| targets_in(store.blocks(f.span))).collect();
+    // Only a walk that ended normally (on a return or the like, not on an
+    // error such as a branch into another function) goes on to its calls.
+    let follows = |f: &Func| f.naming == Naming::End;
+    let mut todo: Vec<u64> = fns.par_iter().filter(|f| follows(f)).flat_map_iter(|f| targets_in(store.blocks(f.span))).collect();
     drop(fns);
     drop(store);
     while !todo.is_empty() {
@@ -1411,7 +1587,7 @@ fn aa_callees(
         base.budget.store(work, std::sync::atomic::Ordering::Relaxed);
         let ctx = Ctx { entries, ..base.clone() };
         let found = analyse_fns(&ctx, &todo, &[], &mut round);
-        todo = found.par_iter().flat_map_iter(|f| targets_in(round.blocks(f.span))).collect();
+        todo = found.par_iter().filter(|f| follows(f)).flat_map_iter(|f| targets_in(round.blocks(f.span))).collect();
     }
     raw.par_sort_unstable();
     raw.dedup();
@@ -1465,24 +1641,114 @@ fn aa_times(fns: &[Func], index: &BlockIndex, order: &[(u64, u32)], calls: &[(u6
 /// stops at another function's block): every function sharing a block
 /// with one analysed earlier is analysed again with the earlier functions'
 /// blocks in the way, and keeps those blocks. `times` are [`aa_times`];
-/// `index` is of `fns` as they are.
-fn first_owner(fns: &mut [Func], store: &mut Store, base: &Ctx, entries: &[u64], times: &[(u32, u32)], index: BlockIndex) {
-    let earlier = |i: usize, a: u64| index.functions_containing(a).into_iter().any(|g| g != i && times[g] < times[i]);
+/// `index` is of `fns` as they are; `switches` their walks' tables.
+///
+/// Two exceptions, where the later function takes the code over as if it
+/// had been made first (`(taker, holder)` pairs):
+/// - the earlier function's walk reached the later one's entry (an edge
+///   or a switch case there): `aa` making the later function at a block
+///   of the earlier one moves every block of the earlier one reachable
+///   from it over to the new function;
+/// - `takes` (sorted): the switch function's undone cases (see
+///   [`case_functions`]).
+#[allow(clippy::too_many_arguments)]
+fn first_owner(
+    fns: &mut [Func],
+    store: &mut Store,
+    base: &Ctx,
+    entries: &[u64],
+    times: &[(u32, u32)],
+    takes: &[(usize, usize)],
+    switches: &[Switch],
+    index: BlockIndex,
+) {
+    // (taker, holder) where the holder, made first, reaches the taker's
+    // entry.
+    let reached: Vec<(usize, usize)> = {
+        let mut at: Vec<(u64, usize)> = fns.par_iter().enumerate().map(|(i, f)| (f.addr, i)).collect();
+        at.par_sort_unstable();
+        let mut by_raw: Vec<(u64, usize)> = fns.par_iter().enumerate().map(|(i, f)| (f.raw, i)).collect();
+        by_raw.par_sort_unstable();
+        let mut cases: Vec<(usize, u64)> = switches
+            .par_iter()
+            .flat_map_iter(|sw| {
+                let lo = by_raw.partition_point(|p| p.0 < sw.raw);
+                by_raw[lo..].iter().take_while(|p| p.0 == sw.raw).flat_map(|p| sw.targets.iter().map(move |&t| (p.1, t)))
+            })
+            .collect();
+        cases.par_sort_unstable();
+        cases.dedup();
+        let mut v: Vec<(usize, usize)> = (0..fns.len())
+            .into_par_iter()
+            .flat_map_iter(|g| {
+                let lo = cases.partition_point(|c| c.0 < g);
+                let sw = cases[lo..].iter().take_while(move |c| c.0 == g).map(|c| c.1);
+                let edges = store.blocks(fns[g].span).iter().flat_map(|b| [b.jump, b.fail]).filter(|&t| t != fcn_cfg::NONE);
+                let at = &at;
+                edges.chain(sw).flat_map(move |t| {
+                    let lo = at.partition_point(|p| p.0 < t);
+                    at[lo..].iter().take_while(move |p| p.0 == t).map(|p| p.1).filter(move |&i| i != g && times[g] < times[i]).map(move |i| (i, g))
+                })
+            })
+            .collect();
+        v.par_sort_unstable();
+        v.dedup();
+        v
+    };
+    let took = |a: usize, b: usize| takes.binary_search(&(a, b)).is_ok() || reached.binary_search(&(a, b)).is_ok();
+    let before = |g: usize, i: usize| took(g, i) || (!took(i, g) && times[g] < times[i]);
+    let earlier = |i: usize, a: u64| index.functions_containing(a).into_iter().any(|g| g != i && before(g, i));
     let redo: Vec<usize> = (0..fns.len())
         .into_par_iter()
         .filter(|&i| store.blocks(fns[i].span).iter().any(|b| earlier(i, b.start)))
         .collect();
-    let again: Vec<(usize, Vec<Block>)> = redo
+    type Again = (usize, Vec<Block>, Vec<(u64, Vec<u64>)>);
+    let again: Vec<Again> = redo
         .par_iter()
         .filter_map(|&i| {
             let covered = |a: u64| earlier(i, a);
             let ctx = Ctx { entries, covered: Some(&covered), ..base.clone() };
             let an = fcn_cfg::analyse(&ctx, fns[i].raw)?;
-            (an.addr == fns[i].addr).then_some((i, an.cfg.blocks))
+            (an.addr == fns[i].addr).then_some((i, an.cfg.blocks, an.switches))
         })
         .collect();
+    // A walk that reaches the inside of an earlier function's block splits
+    // that block there: its tail becomes a block of its own, still the
+    // earlier function's (one edge and one block more, the same cc).
+    let mut cuts: Vec<(usize, u64)> = again
+        .par_iter()
+        .flat_map_iter(|(i, blocks, switches)| {
+            let i = *i;
+            let edges = blocks.iter().flat_map(|b| [b.jump, b.fail]).filter(|&t| t != fcn_cfg::NONE);
+            let cases = switches.iter().flat_map(|sw| sw.1.iter().copied());
+            let mut out = Vec::new();
+            for t in edges.chain(cases) {
+                out.extend(index.functions_containing(t).into_iter().filter(|&g| g != i && before(g, i)).map(|g| (g, t)));
+            }
+            out
+        })
+        .collect();
+    cuts.par_sort_unstable();
+    cuts.dedup();
     drop(index);
-    for (i, blocks) in again {
+    let mut now: HashMap<usize, Vec<Block>> = HashMap::with_capacity(again.len());
+    for (i, blocks, _) in again {
+        now.insert(i, blocks);
+    }
+    for run in cuts.chunk_by(|a, b| a.0 == b.0) {
+        let g = run[0].0;
+        let blocks = now.entry(g).or_insert_with(|| store.blocks(fns[g].span).iter().map(Packed::block).collect());
+        for &(_, t) in run {
+            let k = blocks.partition_point(|b| b.start <= t);
+            if k == 0 || blocks[k - 1].start == t || t >= blocks[k - 1].end {
+                continue;
+            }
+            let b = blocks[k - 1];
+            blocks[k - 1] = Block { start: b.start, end: t, jump: t, fail: fcn_cfg::NONE, cases: 0 };
+            blocks.insert(k, Block { start: t, ..b });
+        }
+    }
+    for (i, blocks) in now {
         fns[i].span = store.push(&blocks);
         fns[i].stored = true;
     }
@@ -1577,8 +1843,16 @@ impl CallTimes<'_> {
 /// switch's cases at once in table order, and leaves conditional branch
 /// targets for after (last first) ([`case_walk`]).
 ///
-/// Returns the new functions by address and the functions that hold a
-/// block at one of them (to be cut there). `fns` is sorted by address.
+/// Where the walk then undoes its cases (see [`case_walk`]), no function
+/// is made there and the switch's function keeps the code it reached
+/// through them instead: it takes the code over from the functions made
+/// before it whose own walk reached one of those cases (a block starting
+/// or an edge landing there), as if it had been made first. A function
+/// whose block merely runs over a case keeps its code.
+///
+/// Returns the new functions by address, the functions that hold a block
+/// at one of them (to be cut there) and the `(taker, holder)` pairs of
+/// undone cases, sorted. `fns` is sorted by address.
 fn case_functions(
     fns: &[Func],
     store: &Store,
@@ -1587,9 +1861,9 @@ fn case_functions(
     code: &Code,
     calls: &CallTimes,
     times: &(dyn Fn(usize) -> (u32, u32) + Sync),
-) -> (Vec<CaseFn>, Vec<usize>) {
+) -> (Vec<CaseFn>, Vec<usize>, Vec<(usize, usize)>) {
     if switches.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     debug_assert!(fns.windows(2).all(|w| w[0].addr <= w[1].addr));
     // The functions the switches are in, by start (asked of switches only).
@@ -1630,7 +1904,7 @@ fn case_functions(
     targets.par_sort_unstable();
     targets.dedup();
     if targets.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let held = held_at(&targets);
     let holders = |t: u64| {
@@ -1655,7 +1929,7 @@ fn case_functions(
     need.sort_unstable();
     need.dedup();
     if need.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     let refined: HashMap<usize, (u32, u32, u64)> = calls.refine(fns, &need, times);
     let times = |i: usize| refined.get(&i).copied().unwrap_or_else(|| {
@@ -1674,7 +1948,7 @@ fn case_functions(
     convs.sort_unstable();
     convs.dedup();
     if convs.is_empty() {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
     // Their unconditional branch targets, to tell whether one lands in an
     // earlier function.
@@ -1693,6 +1967,7 @@ fn case_functions(
         }
     }
     let mut made: Vec<u64> = Vec::new();
+    let mut takes: Vec<(usize, usize)> = Vec::new();
     for &s in &convs {
         let ts = times(s);
         // An unconditional branch to `a` enters another function made
@@ -1705,8 +1980,21 @@ fn case_functions(
             jheld[lo..hi].iter().any(|&(_, g)| g != s && times(g) < ts)
         };
         let cases = |j: u64| by_jump.get(&(s, j)).copied();
-        made.extend(case_walk(fns[s].addr, store.blocks(fns[s].span), code, &cases, &other, &|t| earlier_holder(t, s)));
+        let (ts_made, undone) = case_walk(fns[s].addr, store.blocks(fns[s].span), code, &cases, &other, &|t| earlier_holder(t, s));
+        if undone {
+            // Only from a holder whose own walk reached the case (a block
+            // or an edge there): one that merely runs over it keeps its
+            // code.
+            let reaches = |g: usize, t: u64| store.blocks(fns[g].span).iter().any(|b| b.start == t || b.jump == t || b.fail == t);
+            for t in ts_made {
+                takes.extend(holders(t).iter().filter(|&&(_, g)| g != s && times(g) < ts && reaches(g, t)).map(|&(_, g)| (s, g)));
+            }
+        } else {
+            made.extend(ts_made);
+        }
     }
+    takes.sort_unstable();
+    takes.dedup();
     made.sort_unstable();
     made.dedup();
     // Outside the code sections (a table read past its end) only in the
@@ -1755,13 +2043,14 @@ fn case_functions(
         .collect();
     affected.sort_unstable();
     affected.dedup();
-    (out, affected)
+    (out, affected, takes)
 }
 
 /// The cases `aa`'s walk of one function (entry `entry`, `blocks` sorted
 /// by start) makes functions of: those `conv` accepts that the walk
 /// reaches before an unconditional branch for which `other` holds. `cases`
-/// gives a switch's targets by its jump address.
+/// gives a switch's targets by its jump address. `true` with them when the
+/// walk undoes them all (no functions are made there then).
 fn case_walk<'t>(
     entry: u64,
     blocks: &[Packed],
@@ -1769,7 +2058,7 @@ fn case_walk<'t>(
     cases: &dyn Fn(u64) -> Option<&'t [u64]>,
     other: &dyn Fn(u64) -> bool,
     conv: &dyn Fn(u64) -> bool,
-) -> Vec<u64> {
+) -> (Vec<u64>, bool) {
     #[derive(Clone, Copy, PartialEq)]
     enum Via {
         Start,
@@ -1850,16 +2139,14 @@ fn case_walk<'t>(
             (a, via) = (b.jump, if uncond { Via::Jump } else { Via::Fall });
         }
     }
-    if cancel {
-        made.clear();
-    }
-    made
+    (made, cancel)
 }
 
 /// Makes the [`case_functions`]: their addresses become entries, the
 /// functions holding a block there are analysed again (they stop there
 /// now) and the new functions are appended to `fns`, in address order.
-/// Returns the cases made and the functions analysed again.
+/// Returns the cases made, the functions analysed again and the
+/// `(taker, holder)` pairs of [`case_functions`].
 fn apply_cases(
     fns: &mut Vec<Func>,
     store: &mut Store,
@@ -1868,10 +2155,10 @@ fn apply_cases(
     base: &Ctx,
     calls: &CallTimes,
     times: &[(u32, u32)],
-) -> (Vec<CaseFn>, Vec<usize>) {
-    let (cases, affected) = case_functions(fns, store, switches, entries, base.code, calls, &|i| times[i]);
+) -> (Vec<CaseFn>, Vec<usize>, Vec<(usize, usize)>) {
+    let (cases, affected, takes) = case_functions(fns, store, switches, entries, base.code, calls, &|i| times[i]);
     if cases.is_empty() {
-        return (cases, Vec::new());
+        return (cases, Vec::new(), takes);
     }
     // A few new entries: merged in (sorted, distinct).
     let mut add: Vec<u64> = cases.iter().map(|c| c.addr).filter(|a| entries.binary_search(a).is_err()).collect();
@@ -1911,7 +2198,7 @@ fn apply_cases(
         fns.push(f);
         kept.push(c);
     }
-    (kept, affected)
+    (kept, affected, takes)
 }
 
 /// `fns[..from]` in address order and `fns[from..]` (a few) put among
@@ -1960,9 +2247,6 @@ fn dedup_by_offset(mut found: Vec<Func>) -> Vec<Func> {
     found
 }
 
-/// Roots merged with the known functions per task.
-const MERGE_CHUNK: usize = 1 << 16;
-
 /// Hits `aap` analyses in parallel at a time.
 const PRELUDE_BATCH: usize = 2048;
 
@@ -2003,22 +2287,6 @@ const PRELUDES: [(u32, u32); 4] =
 /// other. Each new function's blocks are in the way of the later hits.
 /// The new functions, in order, with their blocks in a store of their own.
 fn prelude_functions(fns: &[Func], store: &Store, entries: &[u64], ranges: &CodeRanges, code: &Code, base: &Ctx) -> (Vec<Func>, Store) {
-    // What every function's blocks cover: one bit per word of the code
-    // ranges (`aap` runs on small binaries only).
-    let mut covered = {
-        let lo = ranges.0.first().map_or(0, |r| r.0) & !3;
-        let hi = ranges.0.iter().map(|r| r.1).max().unwrap_or(0);
-        let len = if lo < hi && hi - lo <= 1 << 30 { hi - lo } else { 0 };
-        let mut c = Cover::with_map(lo, len);
-        for f in fns.iter() {
-            for b in store.blocks(f.span) {
-                c.add(b.start, b.end());
-            }
-        }
-        c
-    };
-    let mut have: HashSet<u64, AddrHash> = HashSet::with_capacity_and_hasher(fns.len(), AddrHash);
-    have.extend(fns.iter().map(|f| f.addr));
     // The hits of every pattern, collected before any is analysed: in
     // address order per pattern, from 1 MiB chunks scanned in parallel.
     let hits: Vec<Vec<u64>> = {
@@ -2061,6 +2329,31 @@ fn prelude_functions(fns: &[Func], store: &Store, entries: &[u64], ranges: &Code
             .collect();
         (0..4).map(|k| per_chunk.iter().flat_map(|r| r[k].iter().copied()).collect()).collect()
     };
+    functions_at(fns, store, entries, ranges, base, &hits.concat())
+}
+
+/// Every address of `at` (in this order) that no function of `fns` starts
+/// at or holds in its blocks yet, and that is no entry, becomes a
+/// function, analysed with the blocks of `fns` and of the functions made
+/// before it in the way. The new functions, in order, with their blocks in
+/// a store of their own.
+fn functions_at(fns: &[Func], store: &Store, entries: &[u64], ranges: &CodeRanges, base: &Ctx, at: &[u64]) -> (Vec<Func>, Store) {
+    // What every function's blocks cover: one bit per word of the code
+    // ranges, up to 1 GiB of them (beyond, a map of runs).
+    let mut covered = {
+        let lo = ranges.0.first().map_or(0, |r| r.0) & !3;
+        let hi = ranges.0.iter().map(|r| r.1).max().unwrap_or(0);
+        let len = if lo < hi && hi - lo <= 1 << 30 { hi - lo } else { 0 };
+        let mut c = Cover::with_map(lo, len);
+        for f in fns.iter() {
+            for b in store.blocks(f.span) {
+                c.add(b.start, b.end());
+            }
+        }
+        c
+    };
+    let mut have: HashSet<u64, AddrHash> = HashSet::with_capacity_and_hasher(fns.len(), AddrHash);
+    have.extend(fns.iter().map(|f| f.addr));
     let incoming = entries;
     let held = |a: u64, have: &HashSet<u64, AddrHash>, covered: &Cover| {
         have.contains(&a) || covered.contains(a) || incoming.binary_search(&a).is_ok()
@@ -2087,7 +2380,7 @@ fn prelude_functions(fns: &[Func], store: &Store, entries: &[u64], ranges: &Code
         let runs = if note { SEEN.with_borrow_mut(word_runs) } else { Vec::new() };
         (an, runs)
     };
-    let flat: Vec<u64> = hits.into_iter().flatten().collect();
+    let flat = at;
     let (mut made, mut own) = (Vec::new(), Store::default());
     let mut next = 0;
     let mut batch: Vec<u64> = Vec::with_capacity(PRELUDE_BATCH);
@@ -2107,7 +2400,8 @@ fn prelude_functions(fns: &[Func], store: &Store, entries: &[u64], ranges: &Code
             }
             // (Covered now and not then: covered by this batch.)
             let an = if runs.iter().any(|&(s, e)| covered.overlaps(s, e)) { analyse(a, &covered, false).0 } else { an };
-            let Some(an) = an else { continue };
+            // (NOP skipping can move the start onto a function's.)
+            let Some(an) = an.filter(|an| !have.contains(&an.addr)) else { continue };
             for b in &an.cfg.blocks {
                 covered.add(b.start, b.end);
             }
@@ -2124,6 +2418,17 @@ fn prelude_functions(fns: &[Func], store: &Store, entries: &[u64], ranges: &Code
         }
     }
     (made, own)
+}
+
+/// The Objective-C methods of `bin`'s own index (in address order) that
+/// start in a code range where no function of `fns` starts or has a block
+/// yet, made as [`functions_at`] makes them.
+fn known_functions(bin: &MachOBinary, fns: &[Func], store: &Store, entries: &[u64], ranges: &CodeRanges, base: &Ctx) -> (Vec<Func>, Store) {
+    let mut at: Vec<u64> =
+        bin.functions.iter().filter(|f| f.source == NameSource::Objc).map(|f| f.addr).filter(|&a| a != 0 && ranges.contains(a)).collect();
+    at.sort_unstable();
+    at.dedup();
+    functions_at(fns, store, entries, ranges, base, &at)
 }
 
 /// Functions found by emulation: every function's blocks are run (see
@@ -2875,7 +3180,7 @@ fn table_end(code: &Code, pc: u64) -> Option<(u64, u64)> {
 /// `add`/`sub sp, sp, #imm`. Blocks are visited in analysis order (depth
 /// first, jump before fall-through); a block cut short by another
 /// function's code continues to the next control transfer, as the walk did.
-fn stack_args(code: &Code, decoder: &InstDecoder, entry: u64, blocks: &[Packed]) -> u32 {
+fn stack_args(code: &Code, decoder: &InstDecoder, entry: u64, blocks: &[Packed]) -> Box<[u64]> {
     let mut bl: Vec<Block> = blocks.iter().map(Packed::block).collect();
     bl.sort_unstable_by_key(|b| b.start);
     let find = |a: u64| bl.binary_search_by_key(&a, |b| b.start).ok();
@@ -2971,7 +3276,26 @@ fn stack_args(code: &Code, decoder: &InstDecoder, entry: u64, blocks: &[Packed])
             }
         }
     }
-    seen.len() as u32
+    let mut seen: Vec<u64> = seen.into_iter().map(|a| a as u64).collect();
+    seen.sort_unstable();
+    seen.into_boxed_slice()
+}
+
+/// Rizin's `signature` for a function of no known type: its name and its
+/// stack arguments, `name(unknown_t arg_10h, unknown_t arg_20h);`.
+fn signature(name: &str, args: &[u64]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(name.len() + 3 + args.len() * 20);
+    s.push_str(name);
+    s.push('(');
+    for (k, a) in args.iter().enumerate() {
+        if k > 0 {
+            s.push_str(", ");
+        }
+        let _ = write!(s, "unknown_t arg_{a:x}h");
+    }
+    s.push_str(");");
+    s
 }
 
 /// `fcn.` + the address in at least 8 hex digits.
@@ -3307,8 +3631,15 @@ mod tests {
             wide: vec![],
             wide_prefix_end: vec![],
             nargs: vec![],
+            computed: vec![],
             model: Model { entries: vec![], imports: vec![], order: vec![], stored: Stored::default(), raws: vec![] },
         }
+    }
+
+    #[test]
+    fn signatures() {
+        assert_eq!(signature("fcn.00000020", &[]), "fcn.00000020();");
+        assert_eq!(signature("fcn.1", &[0x10, 0x2220]), "fcn.1(unknown_t arg_10h, unknown_t arg_2220h);");
     }
 
     #[test]

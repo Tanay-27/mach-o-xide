@@ -134,7 +134,7 @@ pub fn pdfj(bin: &MachOBinary, addr: u64, xrefs: bool) -> Option<RzPdf> {
                     op.fcn_last = max.wrapping_sub(u64::from(op.size));
                 }
                 if let Some(x) = xt {
-                    op.xrefs_to = x.to(pc);
+                    op.xrefs_to = super::axt::merged(x.to(pc), t.computed_xrefs_to(pc));
                 }
             }
             ops.push(op);

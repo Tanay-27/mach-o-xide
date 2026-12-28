@@ -34,6 +34,10 @@ pub fn run(path: &str, out: Option<&str>) -> Result<(), String> {
     let t = Instant::now();
     let table = b.rz_xrefs();
     let build_s = t.elapsed().as_secs_f64();
+    // The computed branches' references come from the function analysis.
+    let t = Instant::now();
+    let _ = b.rz_functions();
+    let functions_s = t.elapsed().as_secs_f64();
     let t = Instant::now();
     let mut map = serde_json::Map::new();
     for &a in &addrs {
@@ -45,6 +49,7 @@ pub fn run(path: &str, out: Option<&str>) -> Result<(), String> {
         "binary": path,
         "axtj": map,
         "build_s": build_s,
+        "functions_s": functions_s,
         "query_us": if addrs.is_empty() { 0.0 } else { query_s * 1e6 / addrs.len() as f64 },
         "refs": table.len(),
         "instructions": table.instructions,

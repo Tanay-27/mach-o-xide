@@ -1274,6 +1274,7 @@ fn rz_function_dict<'py>(py: Python<'py>, f: &machoxide_core::rizin::functions::
     d.set_item("edges", f.edges)?;
     d.set_item("ebbs", f.ebbs)?;
     d.set_item("nargs", f.nargs)?;
+    d.set_item("signature", &f.signature)?;
     d.set_item("minbound", f.minbound)?;
     d.set_item("maxbound", f.maxbound)?;
     Ok(d)

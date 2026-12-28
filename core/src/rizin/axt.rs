@@ -221,9 +221,29 @@ fn pack(base: u64, from: u64, to: u64, kind: u64) -> Option<u64> {
     Some(u64::from(t) << 32 | u64::from(f) | kind)
 }
 
-/// `axtj @ addr`.
+/// `axtj @ addr`: the sweep's references and those of the branches the
+/// function analysis's emulation computed (a `br` through a register whose
+/// value the sweep cannot know, such as one derived from a stack slot):
+/// `CODE` from the `br`, `DATA` from the instruction that computed it.
+/// Builds both tables on first use.
 pub fn axtj(bin: &MachOBinary, addr: u64) -> Vec<RzXref> {
-    bin.rz_xrefs().to(addr)
+    merged(bin.rz_xrefs().to(addr), bin.rz_functions().computed_xrefs_to(addr))
+}
+
+/// `a` and `b` (each sorted by `from`) merged by `from`; where both have
+/// a reference from the same instruction, `a`'s stays.
+pub fn merged(a: Vec<RzXref>, b: Vec<RzXref>) -> Vec<RzXref> {
+    if b.is_empty() {
+        return a;
+    }
+    let mut out: Vec<RzXref> = a;
+    for x in b {
+        if !out.iter().any(|y| y.from == x.from) {
+            out.push(x);
+        }
+    }
+    out.sort_by_key(|x| x.from);
+    out
 }
 
 // ---------------------------------------------------------------------------

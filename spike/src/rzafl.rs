@@ -25,6 +25,7 @@ fn record(f: &RzFunction) -> Value {
         "edges": f.edges,
         "ebbs": f.ebbs,
         "nargs": f.nargs,
+        "signature": f.signature,
         "minbound": f.minbound,
         "maxbound": f.maxbound,
     })
