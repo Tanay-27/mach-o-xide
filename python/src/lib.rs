@@ -1103,6 +1103,31 @@ impl PyRzStrings {
         })
     }
 
+    /// The section labels rows can carry (`"<index>.<segment>.<section>"`),
+    /// in section order; a row's label is one of these or empty.
+    fn section_labels(&self) -> Vec<String> {
+        self.bin.rz_strings().section_labels().to_vec()
+    }
+
+    /// Ascending indices of the rows whose section label is one of `labels`
+    /// (labels not in `section_labels()` match nothing), plus the rows with an
+    /// empty label when `unlabelled`.
+    #[pyo3(signature = (labels, unlabelled=false))]
+    fn in_sections(&self, py: Python<'_>, labels: Vec<String>, unlabelled: bool) -> Vec<usize> {
+        let b = self.bin.clone();
+        py.detach(move || {
+            let t = b.rz_strings();
+            let wanted: Vec<usize> = t
+                .section_labels()
+                .iter()
+                .enumerate()
+                .filter(|(_, l)| labels.contains(l))
+                .map(|(k, _)| k)
+                .collect();
+            t.in_sections(&wanted, unlabelled)
+        })
+    }
+
     #[getter]
     fn memory_bytes(&self) -> usize {
         self.bin.rz_strings().memory_bytes()
@@ -1347,6 +1372,55 @@ impl PyRzFunctions {
         let b = self.bin.clone();
         let needle = lower_needle.to_string();
         py.detach(move || b.rz_functions().search_ci(&needle))
+    }
+
+    /// Ascending indices of the rows whose `size`, `cc` and `nbbs` (as `rows`
+    /// reports them) lie within the given inclusive bounds; a bound left as
+    /// `None` is open. A bound beyond a field's range selects all rows or
+    /// none, as comparing against it would.
+    #[pyo3(signature = (min_size=None, max_size=None, min_cc=None, max_cc=None, min_nbbs=None, max_nbbs=None))]
+    #[allow(clippy::too_many_arguments)]
+    fn filtered(
+        &self,
+        py: Python<'_>,
+        min_size: Option<i128>,
+        max_size: Option<i128>,
+        min_cc: Option<i128>,
+        max_cc: Option<i128>,
+        min_nbbs: Option<i128>,
+        max_nbbs: Option<i128>,
+    ) -> Vec<usize> {
+        use machoxide_core::rizin::functions::FunctionFilter;
+        // A bound beyond its field's range: a lower bound above it (or an
+        // upper bound below it) selects nothing; one at or past the other end
+        // selects everything, so it is left open.
+        let b = self.bin.clone();
+        py.detach(move || {
+            let bound = |v: Option<i128>, lower: bool, min: i128, max: i128| -> Option<Option<i128>> {
+                match v {
+                    None => Some(None),
+                    Some(v) if lower && v > max => None,
+                    Some(v) if !lower && v < min => None,
+                    Some(v) if lower && v <= min => Some(None),
+                    Some(v) if !lower && v >= max => Some(None),
+                    Some(v) => Some(Some(v)),
+                }
+            };
+            let (u64lo, u64hi) = (0, i128::from(u64::MAX));
+            let (cclo, cchi) = (i128::from(i64::MIN), i128::from(i64::MAX));
+            let (nblo, nbhi) = (0, i128::from(u32::MAX));
+            let f = (|| {
+                Some(FunctionFilter {
+                    min_size: bound(min_size, true, u64lo, u64hi)?.map(|v| v as u64),
+                    max_size: bound(max_size, false, u64lo, u64hi)?.map(|v| v as u64),
+                    min_cc: bound(min_cc, true, cclo, cchi)?.map(|v| v as i64),
+                    max_cc: bound(max_cc, false, cclo, cchi)?.map(|v| v as i64),
+                    min_nbbs: bound(min_nbbs, true, nblo, nbhi)?.map(|v| v as u32),
+                    max_nbbs: bound(max_nbbs, false, nblo, nbhi)?.map(|v| v as u32),
+                })
+            })();
+            f.map_or_else(Vec::new, |f| b.rz_functions().filtered(&f))
+        })
     }
 
     #[getter]

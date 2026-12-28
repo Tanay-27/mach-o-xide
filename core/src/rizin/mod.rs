@@ -185,6 +185,30 @@ impl StringTable {
         (0..self.entries.len()).filter(|&i| self.text(i).contains(needle)).collect()
     }
 
+    /// The section labels strings can carry, as [`get`](Self::get) spells
+    /// them; a string's label is one of these or empty.
+    pub fn section_labels(&self) -> &[String] {
+        &self.sections
+    }
+
+    /// Indices of the strings, ascending, that lie in one of the sections
+    /// numbered `sections` (positions in [`section_labels`](Self::section_labels);
+    /// others ignored), plus the unlabelled ones when `unlabelled`.
+    pub fn in_sections(&self, sections: &[usize], unlabelled: bool) -> Vec<usize> {
+        let mut want = vec![false; self.sections.len()];
+        for &k in sections {
+            if let Some(w) = want.get_mut(k) {
+                *w = true;
+            }
+        }
+        (0..self.entries.len())
+            .filter(|&i| match self.entries[i].section {
+                NO_SECTION => unlabelled,
+                k => want[k as usize],
+            })
+            .collect()
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<Entry>() + self.text.capacity()
     }
@@ -197,4 +221,54 @@ impl StringTable {
 pub fn izz(bin: &MachOBinary, interval: Option<usize>) -> Vec<RzString> {
     let t = StringTable::build(bin, interval);
     (0..t.len()).map(|i| t.get(i)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(sections: &[u16]) -> StringTable {
+        let entries = sections
+            .iter()
+            .enumerate()
+            .map(|(i, &section)| Entry {
+                off: i as u64,
+                text_start: i as u64,
+                text_len: 1,
+                size: 2,
+                length: 1,
+                section,
+                encoding: izz::Encoding::Ascii,
+            })
+            .collect();
+        StringTable {
+            entries,
+            text: "abcdefgh"[..sections.len()].to_string(),
+            sections: vec!["0.__TEXT.__text".into(), "1.__TEXT.__cstring".into(), "2.__DATA.__data".into()],
+            maps: vec![],
+            base: 0,
+        }
+    }
+
+    #[test]
+    fn in_sections_selects_by_section_number() {
+        let t = table(&[1, NO_SECTION, 2, 1, 0, NO_SECTION]);
+        assert_eq!(t.section_labels().len(), 3);
+        assert_eq!(t.in_sections(&[1], false), vec![0, 3]);
+        assert_eq!(t.in_sections(&[2, 0], false), vec![2, 4]);
+        assert_eq!(t.in_sections(&[], true), vec![1, 5]);
+        assert_eq!(t.in_sections(&[1], true), vec![0, 1, 3, 5]);
+        assert_eq!(t.in_sections(&[], false), Vec::<usize>::new());
+        // Out-of-range numbers are ignored.
+        assert_eq!(t.in_sections(&[7, 2], false), vec![2]);
+        // Every selected row carries the label it was selected by.
+        for k in 0..3 {
+            for i in t.in_sections(&[k], false) {
+                assert_eq!(t.get(i).section, t.section_labels()[k]);
+            }
+        }
+        for i in t.in_sections(&[], true) {
+            assert_eq!(t.get(i).section, "");
+        }
+    }
 }

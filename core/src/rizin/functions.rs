@@ -558,6 +558,18 @@ impl Store {
     }
 }
 
+/// Inclusive bounds for [`FunctionTable::filtered`]; `None` leaves that end
+/// of a field open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FunctionFilter {
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub min_cc: Option<i64>,
+    pub max_cc: Option<i64>,
+    pub min_nbbs: Option<u32>,
+    pub max_nbbs: Option<u32>,
+}
+
 /// Compact, indexed `aflj` result: build once, query many times.
 pub struct FunctionTable {
     rows: Vec<Row>,
@@ -1403,6 +1415,22 @@ impl FunctionTable {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Indices of the rows, ascending, whose size (as [`get`](Self::get)
+    /// reports it), `cc` and `nbbs` lie within the inclusive bounds of `f`.
+    pub fn filtered(&self, f: &FunctionFilter) -> Vec<usize> {
+        fn within<T: PartialOrd>(v: T, lo: Option<T>, hi: Option<T>) -> bool {
+            lo.is_none_or(|lo| v >= lo) && hi.is_none_or(|hi| v <= hi)
+        }
+        (0..self.rows.len())
+            .filter(|&i| {
+                let r = &self.rows[i];
+                within(r.maxbound - r.minbound, f.min_size, f.max_size)
+                    && within(i64::from(r.cc), f.min_cc, f.max_cc)
+                    && within(r.nbbs, f.min_nbbs, f.max_nbbs)
+            })
+            .collect()
     }
 
     /// Row `i`'s `maxbound`.
@@ -3633,6 +3661,32 @@ mod tests {
             nargs: vec![],
             computed: vec![],
             model: Model { entries: vec![], imports: vec![], order: vec![], stored: Stored::default(), raws: vec![] },
+        }
+    }
+
+    #[test]
+    fn filtered_bounds_each_field_inclusively() {
+        let mut t = table(&[(0x1000, 4, "a"), (0x2000, 40, "b"), (0x3000, 400, "c"), (0x4000, 0, "d")]);
+        for (i, (cc, nbbs)) in [(-1, 1), (5, 3), (12, 30), (0, 0)].into_iter().enumerate() {
+            t.rows[i].cc = cc;
+            t.rows[i].nbbs = nbbs;
+        }
+        let f = |f: FunctionFilter| t.filtered(&f);
+        assert_eq!(f(FunctionFilter::default()), vec![0, 1, 2, 3]);
+        assert_eq!(f(FunctionFilter { min_size: Some(40), ..Default::default() }), vec![1, 2]);
+        assert_eq!(f(FunctionFilter { max_size: Some(40), ..Default::default() }), vec![0, 1, 3]);
+        assert_eq!(f(FunctionFilter { min_cc: Some(5), ..Default::default() }), vec![1, 2]);
+        assert_eq!(f(FunctionFilter { max_cc: Some(-1), ..Default::default() }), vec![0]);
+        assert_eq!(f(FunctionFilter { min_cc: Some(i64::MAX), ..Default::default() }), Vec::<usize>::new());
+        assert_eq!(f(FunctionFilter { min_nbbs: Some(1), max_nbbs: Some(3), ..Default::default() }), vec![0, 1]);
+        assert_eq!(
+            f(FunctionFilter { min_size: Some(1), min_cc: Some(0), max_nbbs: Some(29), ..Default::default() }),
+            vec![1]
+        );
+        // `size` is the bounds' span, as `get` reports it.
+        for i in 0..t.len() {
+            let size = t.get(i).size;
+            assert!(f(FunctionFilter { min_size: Some(size), max_size: Some(size), ..Default::default() }).contains(&i));
         }
     }
 

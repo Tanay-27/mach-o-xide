@@ -70,6 +70,7 @@ def check_synthetic() -> None:
         rz = m.rz_strings()
         assert len(rz) >= 1
         assert len(m.rz_functions()) >= 1
+        check_table_filters(rz, m.rz_functions())
         afij = m.rz_afij(BASE + TEXT_OFF)
         assert afij and all(f["signature"] == f["name"] + "();" for f in afij), afij
         assert isinstance(m.rz_axtj(BASE + CSTR_OFF), list)
@@ -77,9 +78,38 @@ def check_synthetic() -> None:
         print(f"synthetic ok: {len(strings)} string(s), {m.function_count} function(s), refs {refs}")
 
 
+def check_table_filters(rz, fns) -> None:
+    """`in_sections` and `filtered` select exactly what a scan of `rows` does."""
+    rows = rz.rows(0, len(rz))
+    labels = rz.section_labels()
+    assert all(r[3] in labels or r[3] == "" for r in rows), (labels, rows)
+    for wanted in [[], labels, labels[:1], labels[1:], ["no.such.section"]]:
+        for unlabelled in (False, True):
+            got = rz.in_sections(wanted, unlabelled)
+            want = [i for i, r in enumerate(rows) if r[3] in wanted or (unlabelled and r[3] == "")]
+            assert got == want, (wanted, unlabelled, got, want)
+
+    frows = fns.rows(0, len(fns))
+
+    def sample(values):
+        values = sorted(values)
+        return values[:: max(1, len(values) // 16)] + values[-1:]
+
+    assert fns.filtered() == list(range(len(frows)))
+    for size in sample({r[2] for r in frows}) + [0, 2**64, -1]:
+        assert fns.filtered(min_size=size) == [i for i, r in enumerate(frows) if r[2] >= size]
+        assert fns.filtered(max_size=size) == [i for i, r in enumerate(frows) if r[2] <= size]
+    for cc in sample({r[3] for r in frows}) + [-(2**63) - 1, 2**63]:
+        assert fns.filtered(min_cc=cc) == [i for i, r in enumerate(frows) if r[3] >= cc]
+        assert fns.filtered(max_cc=cc) == [i for i, r in enumerate(frows) if r[3] <= cc]
+    for nbbs in sample({r[4] for r in frows}) + [0, 2**32]:
+        assert fns.filtered(min_nbbs=nbbs, max_nbbs=nbbs) == [i for i, r in enumerate(frows) if r[4] == nbbs]
+
+
 def summarise(path: str) -> None:
     m = machoxide.MachO.open(path)
     st, fn = m.rz_strings(), m.rz_functions()
+    check_table_filters(st, fn)
     m.prewarm()
     print(f"{os.path.basename(path)}: {len(st)} rz strings, {len(fn)} rz functions, stats {m.stats}")
 
